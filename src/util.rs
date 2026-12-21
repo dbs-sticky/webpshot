@@ -1,11 +1,11 @@
 use crate::config::APP_NAME;
+use std::cmp::Reverse;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -41,33 +41,82 @@ pub fn staging_dir() -> PathBuf {
     env::temp_dir().join(APP_NAME)
 }
 
-/// Keep at most `keep` newest `.webp` files in the staging directory and remove older ones.
-pub fn prune_staging_dir(dir: &Path, keep: usize) {
+/// Check whether a filename matches WebPShot's generated `YYYYMMDD-HHMMSS-mmm-N.webp` pattern.
+pub fn is_generated_webp_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix(".webp")
+        .or_else(|| name.strip_suffix(".WEBP"))
+        .or_else(|| {
+            if name.len() > 5 && name[name.len() - 5..].eq_ignore_ascii_case(".webp") {
+                Some(&name[..name.len() - 5])
+            } else {
+                None
+            }
+        })
+    else {
+        return false;
+    };
+
+    let mut parts = stem.split('-');
+    let (Some(date), Some(time), Some(millis), Some(seq), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+
+    date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+        && time.len() == 6
+        && time.bytes().all(|b| b.is_ascii_digit())
+        && millis.len() == 3
+        && millis.bytes().all(|b| b.is_ascii_digit())
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Keep at most `keep` newest WebPShot-generated `.webp` regular files in `dir` and remove older
+/// ones. Leaves unrelated files, directories, symlinks, and `protected` untouched.
+pub fn prune_staging_dir(dir: &Path, keep: usize, protected: Option<&Path>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
+    let protected_name = protected.and_then(|p| p.file_name().map(|n| n.to_os_string()));
+
+    let mut files: Vec<(SystemTime, String, PathBuf)> = entries
         .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
-        })
-        .filter_map(|p| {
-            let mtime = fs::metadata(&p)
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !is_generated_webp_name(&name) {
+                return None;
+            }
+            let path = e.path();
+            let mtime = e
+                .metadata()
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((mtime, p))
+            Some((mtime, name, path))
         })
         .collect();
 
     if files.len() <= keep {
         return;
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, old_path) in files.into_iter().skip(keep) {
+
+    // Newest mtime first, breaking equal-timestamp ties by filename descending
+    files.sort_by_key(|(mtime, name, _)| (Reverse(*mtime), Reverse(name.clone())));
+
+    for (_, _, old_path) in files.into_iter().skip(keep) {
+        if let Some(ref prot) = protected_name
+            && old_path.file_name().is_some_and(|n| n == prot)
+        {
+            continue;
+        }
         let _ = fs::remove_file(old_path);
     }
 }
@@ -84,6 +133,7 @@ pub fn unique_webp_path(folder: &Path) -> PathBuf {
         wSecond: 0,
         wMilliseconds: 0,
     };
+    // SAFETY: GetLocalTime writes into a valid mutable SYSTEMTIME pointer.
     unsafe {
         GetLocalTime(&mut st);
     }
@@ -105,6 +155,7 @@ pub fn unique_webp_path(folder: &Path) -> PathBuf {
 pub fn open_path(path: &Path) {
     let verb = to_wide("open");
     let target = to_wide(&path.to_string_lossy());
+    // SAFETY: Null-terminated UTF-16 pointers remain valid for the duration of ShellExecuteW.
     unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -117,9 +168,70 @@ pub fn open_path(path: &Path) {
     }
 }
 
-/// Hint Windows to trim transient memory pages (e.g. after releasing full-screen screenshot buffers).
-pub fn trim_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn recognizes_only_generated_webp_names() {
+        assert!(is_generated_webp_name("20261221-153000-042-1.webp"));
+        assert!(is_generated_webp_name("20261221-153000-042-12.WEBP"));
+        assert!(!is_generated_webp_name("screenshot.webp"));
+        assert!(!is_generated_webp_name("20261221-153000-042.webp"));
+        assert!(!is_generated_webp_name("20261221-153000-042-1.png"));
+        assert!(!is_generated_webp_name("20261221-153000-042-a.webp"));
+        assert!(!is_generated_webp_name("20261221-153000-042-1-extra.webp"));
+    }
+
+    #[test]
+    fn prunes_only_oldest_owned_files_and_protects_unrelated_entries() {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("webpshot_prune_test_{}_{}", std::process::id(), id));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Create 25 generated files with equal mtimes (tie-breaker sorts by name descending)
+        let mut generated = Vec::new();
+        for i in 1..=25u32 {
+            let name = format!("20261221-1200{:02}-000-1.webp", i);
+            let p = dir.join(&name);
+            fs::write(&p, b"webp").unwrap();
+            generated.push(p);
+        }
+
+        // Unrelated entries that must never be touched
+        let unrelated_webp = dir.join("my-custom-photo.webp");
+        let unrelated_txt = dir.join("notes.txt");
+        let decoy_dir = dir.join("20261221-110000-000-1.webp");
+        fs::write(&unrelated_webp, b"keep").unwrap();
+        fs::write(&unrelated_txt, b"keep").unwrap();
+        fs::create_dir_all(&decoy_dir).unwrap();
+
+        // Protect the very oldest generated file (#1) so #1 survives and #2..=#6 are pruned
+        prune_staging_dir(&dir, 20, Some(&generated[0]));
+
+        assert!(generated[0].exists(), "protected oldest file must survive");
+        for p in &generated[1..5] {
+            assert!(!p.exists(), "expected {} to be pruned", p.display());
+        }
+        // Keep newest 20 (#6..=#25) + protected #1 = 21 total generated files
+        for p in &generated[5..] {
+            assert!(p.exists(), "expected {} to remain", p.display());
+        }
+        assert!(unrelated_webp.exists());
+        assert!(unrelated_txt.exists());
+        assert!(decoy_dir.is_dir());
+
+        // Without protection, exact 5 oldest are pruned leaving 20
+        prune_staging_dir(&dir, 20, None);
+        assert!(!generated[0].exists());
+        let remaining_gen = generated.iter().filter(|p| p.exists()).count();
+        assert_eq!(remaining_gen, 20);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

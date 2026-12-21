@@ -1,15 +1,16 @@
 use crate::util::to_wide;
-use crate::webp_enc::{ImageData, Pixels};
-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader};
-use std::fs::File;
+use crate::webp_enc::{
+    ImageData, MAX_DECODED_BYTES, MAX_RAW_INPUT_BYTES, MAX_WEBP_DIM, Pixels,
+    validate_image_dimensions,
+};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, Limits};
+use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_BITFIELDS, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteDC,
-    GetDIBits, GetObjectW, HBITMAP, CreateCompatibleDC,
+    BI_BITFIELDS, BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
+    DeleteDC, GetDIBits, GetObjectW, HBITMAP,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -24,23 +25,74 @@ const CF_DIB: u32 = 8;
 const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 
+#[derive(Debug)]
+pub enum RawClipboardPayload {
+    Png { bytes: Vec<u8>, has_fallback: bool },
+    DibV5 { bytes: Vec<u8>, has_fallback: bool },
+    Dib { bytes: Vec<u8>, has_fallback: bool },
+    Bitmap(ImageData),
+    Hdrop(Vec<u8>),
+}
+
+#[derive(Debug)]
+pub struct ClipboardSnapshot {
+    /// Sequence number sampled AFTER fetching clipboard data (accounts for delayed rendering)
+    /// while the clipboard was still open.
+    pub sequence: u32,
+    pub payload: RawClipboardPayload,
+    /// Stage index (0 = PNG, 1 = DIBV5, 2 = DIB, 3 = BITMAP, 4 = HDROP) so fallback retries
+    /// advance strictly past any malformed preferred format.
+    pub stage: u8,
+}
+
+#[derive(Debug)]
+pub enum ClipboardReadTry {
+    Busy,
+    Empty,
+    Ready(ClipboardSnapshot),
+    Error(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PublishTry {
+    Busy,
+    Stale,
+    Published(u32),
+    Error(String),
+}
+
+#[derive(Debug)]
+pub enum DecodeClipboardOutcome {
+    Image(ImageData),
+    Empty,
+    /// Preferred format failed to decode, but a lower-priority format existed on the same copy.
+    NeedsFallback {
+        next_stage: u8,
+    },
+    Error(String),
+}
+
 pub fn png_clipboard_format() -> u32 {
     let name = to_wide("PNG");
+    // SAFETY: Null-terminated UTF-16 string valid for call duration.
     unsafe { RegisterClipboardFormatW(name.as_ptr()) }
 }
 
-fn preferred_drop_effect_format() -> u32 {
+pub fn preferred_drop_effect_format() -> u32 {
     let name = to_wide("Preferred DropEffect");
+    // SAFETY: Null-terminated UTF-16 string valid for call duration.
     unsafe { RegisterClipboardFormatW(name.as_ptr()) }
 }
 
 pub fn sequence_number() -> u32 {
+    // SAFETY: Stateless Win32 query.
     unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Fast non-locking check for whether the clipboard currently holds an image (excluding file drops).
 pub fn has_convertible_image(exclude_file_drops: bool) -> bool {
     let png_fmt = png_clipboard_format();
+    // SAFETY: IsClipboardFormatAvailable requires no clipboard lock.
     unsafe {
         if exclude_file_drops && IsClipboardFormatAvailable(CF_HDROP) != 0 {
             return false;
@@ -56,59 +108,24 @@ struct ClipboardGuard;
 
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
+        // SAFETY: Only constructed after a successful `OpenClipboard`.
         unsafe {
             CloseClipboard();
         }
     }
 }
 
-fn open_clipboard_with_retry(owner: HWND) -> Result<ClipboardGuard, String> {
-    for _ in 0..20 {
-        if unsafe { OpenClipboard(owner) != 0 } {
-            return Ok(ClipboardGuard);
-        }
-        thread::sleep(Duration::from_millis(35));
+fn try_open_clipboard(owner: HWND) -> Option<ClipboardGuard> {
+    // SAFETY: `owner` is a live top-level window owned by the calling thread.
+    if unsafe { OpenClipboard(owner) != 0 } {
+        Some(ClipboardGuard)
+    } else {
+        None
     }
-    Err("Clipboard is busy".to_string())
 }
 
-fn put_items(owner: HWND, items: &[(u32, &[u8])]) -> Result<u32, String> {
-    let _guard = open_clipboard_with_retry(owner)?;
-    unsafe {
-        if EmptyClipboard() == 0 {
-            return Err("EmptyClipboard failed".to_string());
-        }
-        for &(fmt, payload) in items {
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, payload.len());
-            if hmem.is_null() {
-                return Err("GlobalAlloc failed".to_string());
-            }
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                GlobalFree(hmem);
-                return Err("GlobalLock failed".to_string());
-            }
-            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
-            GlobalUnlock(hmem);
-            if SetClipboardData(fmt, hmem).is_null() {
-                GlobalFree(hmem);
-                return Err("SetClipboardData failed".to_string());
-            }
-        }
-    }
-    drop(_guard);
-    Ok(sequence_number())
-}
-
-/// Put a single file onto the clipboard as CF_HDROP + DROPEFFECT_COPY.
-pub fn copy_file(owner: HWND, path: &Path) -> Result<u32, String> {
-    let hdrop = build_hdrop_payload(path);
-    let drop_effect = 1u32.to_le_bytes();
-    let drop_fmt = preferred_drop_effect_format();
-    put_items(owner, &[(CF_HDROP, &hdrop), (drop_fmt, &drop_effect)])
-}
-
-fn build_hdrop_payload(path: &Path) -> Vec<u8> {
+/// Build the `CF_HDROP` `DROPFILES` payload bytes off the UI thread before acquiring clipboard lock.
+pub fn build_hdrop_payload(path: &Path) -> Vec<u8> {
     // DROPFILES header: pFiles (u32 = 20), pt.x (i32 = 0), pt.y (i32 = 0), fNC (u32 = 0), fWide (u32 = 1)
     let mut buf = Vec::with_capacity(20 + 260);
     buf.extend_from_slice(&20u32.to_le_bytes());
@@ -127,87 +144,302 @@ fn build_hdrop_payload(path: &Path) -> Vec<u8> {
     buf
 }
 
-/// Read an image currently on the Windows clipboard (`PNG`, `CF_DIBV5`, `CF_DIB`, or `CF_BITMAP`).
-/// When `allow_file_drop` is true (manual trigger), also accepts a single copied `.png`, `.jpg`/`.jpeg`,
-/// `.bmp`, or static `.gif` file from File Explorer (`CF_HDROP`).
-pub fn read_image(owner: HWND, allow_file_drop: bool) -> Result<Option<ImageData>, String> {
+/// Non-blocking single attempt to publish prebuilt `CF_HDROP` + `Preferred DropEffect` payloads
+/// if and only if the job is still fresh and the clipboard sequence still equals `expected_seq`.
+pub fn try_publish_hdrop_if_fresh(
+    owner: HWND,
+    hdrop_payload: &[u8],
+    expected_seq: u32,
+    is_still_current: impl FnOnce() -> bool,
+) -> PublishTry {
+    let drop_effect = 1u32.to_le_bytes();
+    let drop_fmt = preferred_drop_effect_format();
+
+    let Some(_guard) = try_open_clipboard(owner) else {
+        return PublishTry::Busy;
+    };
+
+    // Recheck freshness *inside* the clipboard lock immediately before EmptyClipboard
+    if !is_still_current() || sequence_number() != expected_seq {
+        return PublishTry::Stale;
+    }
+
+    let items: &[(u32, &[u8])] = &[(CF_HDROP, hdrop_payload), (drop_fmt, &drop_effect)];
+
+    // SAFETY: Clipboard is currently open and owned by `owner`. Each GlobalAlloc handle is either
+    // transferred to Windows via SetClipboardData or freed on error.
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return PublishTry::Error("EmptyClipboard failed".to_string());
+        }
+        for &(fmt, payload) in items {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, payload.len());
+            if hmem.is_null() {
+                return PublishTry::Error("GlobalAlloc failed".to_string());
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return PublishTry::Error("GlobalLock failed".to_string());
+            }
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(fmt, hmem).is_null() {
+                GlobalFree(hmem);
+                return PublishTry::Error("SetClipboardData failed".to_string());
+            }
+        }
+    }
+
+    // Sample sequence number BEFORE CloseClipboard so another app cannot interleave and be
+    // mistakenly marked as WebPShot's own write.
+    let published_seq = sequence_number();
+    drop(_guard);
+    PublishTry::Published(published_seq)
+}
+
+/// Non-blocking single attempt to snapshot the highest-priority raw clipboard payload at or after
+/// `min_stage`, then close the clipboard immediately so decoding happens off the UI thread.
+///
+/// If `expected_seq` is `Some(seq)` (used during fallback after a malformed preferred format),
+/// verifies the clipboard sequence has not changed before reading.
+pub fn try_snapshot_clipboard(
+    owner: HWND,
+    allow_file_drop: bool,
+    min_stage: u8,
+    expected_seq: Option<u32>,
+) -> ClipboardReadTry {
     let png_fmt = png_clipboard_format();
-    let hdrop_bytes: Option<Vec<u8>>;
+    let Some(_guard) = try_open_clipboard(owner) else {
+        return ClipboardReadTry::Busy;
+    };
 
+    if let Some(req_seq) = expected_seq
+        && sequence_number() != req_seq
     {
-        let _guard = open_clipboard_with_retry(owner)?;
-
-        // 1. Prefer registered "PNG" format (preserves exact alpha from Snipping Tool / browsers)
-        if png_fmt != 0 {
-            if let Some(bytes) = read_global_bytes(png_fmt) {
-                if let Ok(img) = decode_png(&bytes) {
-                    return Ok(Some(img));
-                }
-            }
-        }
-
-        // 2. CF_DIBV5 (preserves alpha masks when present)
-        if let Some(bytes) = read_global_bytes(CF_DIBV5) {
-            if let Ok(img) = decode_dib(&bytes) {
-                return Ok(Some(img));
-            }
-        }
-
-        // 3. CF_DIB
-        if let Some(bytes) = read_global_bytes(CF_DIB) {
-            if let Ok(img) = decode_dib(&bytes) {
-                return Ok(Some(img));
-            }
-        }
-
-        // 4. CF_BITMAP fallback via GDI GetDIBits (handles paletted / 16-bit / exotic formats)
-        unsafe {
-            let hbmp = GetClipboardData(CF_BITMAP) as HBITMAP;
-            if !hbmp.is_null() {
-                if let Some(img) = read_hbitmap(hbmp) {
-                    return Ok(Some(img));
-                }
-            }
-        }
-
-        // 5. Capture raw CF_HDROP bytes (decoded from disk after CloseClipboard so clipboard isn't held during file I/O)
-        hdrop_bytes = if allow_file_drop {
-            read_global_bytes(CF_HDROP)
-        } else {
-            None
-        };
+        return ClipboardReadTry::Empty;
     }
 
-    if let Some(raw) = hdrop_bytes {
-        let paths = parse_hdrop_paths(&raw);
-        let mut image_paths = Vec::new();
-        let mut has_webp = false;
+    // SAFETY: Clipboard is open for this scope; availability queries do not retain pointers.
+    let (avail_png, avail_dibv5, avail_dib, avail_bitmap, avail_hdrop) = unsafe {
+        (
+            png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0,
+            IsClipboardFormatAvailable(CF_DIBV5) != 0,
+            IsClipboardFormatAvailable(CF_DIB) != 0,
+            IsClipboardFormatAvailable(CF_BITMAP) != 0,
+            allow_file_drop && IsClipboardFormatAvailable(CF_HDROP) != 0,
+        )
+    };
 
-        for p in paths {
-            if !p.is_file() {
-                continue;
-            }
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_ascii_lowercase());
-            match ext.as_deref() {
-                Some("png" | "jpg" | "jpeg" | "gif" | "bmp") => image_paths.push(p),
-                Some("webp") => has_webp = true,
-                _ => {}
-            }
-        }
+    let mut last_oversized: Option<String> = None;
 
-        if image_paths.len() == 1 {
-            return decode_image_file(&image_paths[0]).map(Some);
-        } else if image_paths.len() > 1 {
-            return Err("Select a single image file to convert.".to_string());
-        } else if has_webp {
-            return Err("Clipboard already contains a WebP file.".to_string());
+    // Stage 0: Registered "PNG"
+    if min_stage == 0 && avail_png {
+        match read_global_bytes_bounded(png_fmt) {
+            GlobalRead::Bytes(bytes) => {
+                let seq = sequence_number();
+                let has_fallback = avail_dibv5 || avail_dib || avail_bitmap || avail_hdrop;
+                return ClipboardReadTry::Ready(ClipboardSnapshot {
+                    sequence: seq,
+                    payload: RawClipboardPayload::Png {
+                        bytes,
+                        has_fallback,
+                    },
+                    stage: 0,
+                });
+            }
+            GlobalRead::TooLarge(msg) => last_oversized = Some(msg),
+            GlobalRead::Missing => {}
         }
     }
 
-    Ok(None)
+    // Stage 1: CF_DIBV5
+    if min_stage <= 1 && avail_dibv5 {
+        match read_global_bytes_bounded(CF_DIBV5) {
+            GlobalRead::Bytes(bytes) => {
+                let seq = sequence_number();
+                let has_fallback = avail_dib || avail_bitmap || avail_hdrop;
+                return ClipboardReadTry::Ready(ClipboardSnapshot {
+                    sequence: seq,
+                    payload: RawClipboardPayload::DibV5 {
+                        bytes,
+                        has_fallback,
+                    },
+                    stage: 1,
+                });
+            }
+            GlobalRead::TooLarge(msg) => last_oversized = Some(msg),
+            GlobalRead::Missing => {}
+        }
+    }
+
+    // Stage 2: CF_DIB
+    if min_stage <= 2 && avail_dib {
+        match read_global_bytes_bounded(CF_DIB) {
+            GlobalRead::Bytes(bytes) => {
+                let seq = sequence_number();
+                let has_fallback = avail_bitmap || avail_hdrop;
+                return ClipboardReadTry::Ready(ClipboardSnapshot {
+                    sequence: seq,
+                    payload: RawClipboardPayload::Dib {
+                        bytes,
+                        has_fallback,
+                    },
+                    stage: 2,
+                });
+            }
+            GlobalRead::TooLarge(msg) => last_oversized = Some(msg),
+            GlobalRead::Missing => {}
+        }
+    }
+
+    // Stage 3: CF_BITMAP (materialized via GetDIBits while clipboard is still open; handle never escapes)
+    if min_stage <= 3 && avail_bitmap {
+        // SAFETY: Clipboard is open; `hbmp` is only read synchronously within this block.
+        let hbmp = unsafe { GetClipboardData(CF_BITMAP) as HBITMAP };
+        if !hbmp.is_null() {
+            match read_hbitmap(hbmp) {
+                Ok(img) => {
+                    let seq = sequence_number();
+                    return ClipboardReadTry::Ready(ClipboardSnapshot {
+                        sequence: seq,
+                        payload: RawClipboardPayload::Bitmap(img),
+                        stage: 3,
+                    });
+                }
+                Err(msg) => last_oversized = Some(msg),
+            }
+        }
+    }
+
+    // Stage 4: CF_HDROP (Explorer file copy; disk decode happens off the UI thread)
+    if min_stage <= 4 && avail_hdrop {
+        match read_global_bytes_bounded(CF_HDROP) {
+            GlobalRead::Bytes(bytes) => {
+                let seq = sequence_number();
+                return ClipboardReadTry::Ready(ClipboardSnapshot {
+                    sequence: seq,
+                    payload: RawClipboardPayload::Hdrop(bytes),
+                    stage: 4,
+                });
+            }
+            GlobalRead::TooLarge(msg) => last_oversized = Some(msg),
+            GlobalRead::Missing => {}
+        }
+    }
+
+    if let Some(err) = last_oversized {
+        ClipboardReadTry::Error(err)
+    } else {
+        ClipboardReadTry::Empty
+    }
+}
+
+/// Decode a snapshotted raw clipboard payload completely off the UI thread.
+pub fn decode_snapshot_payload(payload: RawClipboardPayload, stage: u8) -> DecodeClipboardOutcome {
+    match payload {
+        RawClipboardPayload::Png {
+            bytes,
+            has_fallback,
+        } => match decode_png(&bytes) {
+            Ok(img) => DecodeClipboardOutcome::Image(img),
+            Err(e) if has_fallback => {
+                let _ = e;
+                DecodeClipboardOutcome::NeedsFallback {
+                    next_stage: stage + 1,
+                }
+            }
+            Err(e) => DecodeClipboardOutcome::Error(e),
+        },
+        RawClipboardPayload::DibV5 {
+            bytes,
+            has_fallback,
+        }
+        | RawClipboardPayload::Dib {
+            bytes,
+            has_fallback,
+        } => match decode_dib(&bytes) {
+            Ok(img) => DecodeClipboardOutcome::Image(img),
+            Err(e) if has_fallback => {
+                let _ = e;
+                DecodeClipboardOutcome::NeedsFallback {
+                    next_stage: stage + 1,
+                }
+            }
+            Err(e) => DecodeClipboardOutcome::Error(e),
+        },
+        RawClipboardPayload::Bitmap(img) => DecodeClipboardOutcome::Image(img),
+        RawClipboardPayload::Hdrop(raw) => decode_hdrop_file(&raw),
+    }
+}
+
+fn decode_hdrop_file(raw: &[u8]) -> DecodeClipboardOutcome {
+    let paths = parse_hdrop_paths(raw);
+    let mut image_paths = Vec::new();
+    let mut has_webp = false;
+
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("png" | "jpg" | "jpeg" | "gif" | "bmp") => image_paths.push(p),
+            Some("webp") => has_webp = true,
+            _ => {}
+        }
+    }
+
+    if image_paths.len() == 1 {
+        match decode_image_file(&image_paths[0]) {
+            Ok(img) => DecodeClipboardOutcome::Image(img),
+            Err(e) => DecodeClipboardOutcome::Error(e),
+        }
+    } else if image_paths.len() > 1 {
+        DecodeClipboardOutcome::Error("Select a single image file to convert.".to_string())
+    } else if has_webp {
+        DecodeClipboardOutcome::Error("Clipboard already contains a WebP file.".to_string())
+    } else {
+        DecodeClipboardOutcome::Empty
+    }
+}
+
+enum GlobalRead {
+    Bytes(Vec<u8>),
+    TooLarge(String),
+    Missing,
+}
+
+fn read_global_bytes_bounded(fmt: u32) -> GlobalRead {
+    // SAFETY: Caller holds an active `OpenClipboard`. Memory handle is locked, copied to owned
+    // `Vec<u8>` (only if within `MAX_RAW_INPUT_BYTES`), and unlocked before returning.
+    unsafe {
+        let handle = GetClipboardData(fmt);
+        if handle.is_null() {
+            return GlobalRead::Missing;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 {
+            return GlobalRead::Missing;
+        }
+        if size > MAX_RAW_INPUT_BYTES {
+            return GlobalRead::TooLarge(format!(
+                "Clipboard image ({} MiB) exceeds {} MiB raw buffer limit",
+                size / (1024 * 1024),
+                MAX_RAW_INPUT_BYTES / (1024 * 1024)
+            ));
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return GlobalRead::Missing;
+        }
+        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+        GlobalUnlock(handle);
+        GlobalRead::Bytes(bytes)
+    }
 }
 
 fn parse_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
@@ -216,16 +448,17 @@ fn parse_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
     }
     let p_files = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
     let f_wide = u32::from_le_bytes(data[16..20].try_into().unwrap()) != 0;
-    if p_files >= data.len() {
+    if p_files < 20 || p_files >= data.len() {
         return Vec::new();
     }
     let tail = &data[p_files..];
 
     let mut out = Vec::new();
     if f_wide {
-        let mut units = Vec::with_capacity(tail.len() / 2);
-        for pair in tail.chunks_exact(2) {
-            units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        let (pairs, _) = tail.as_chunks::<2>();
+        let mut units = Vec::with_capacity(pairs.len());
+        for &[lo, hi] in pairs {
+            units.push(u16::from_le_bytes([lo, hi]));
         }
         let mut start = 0;
         while start < units.len() {
@@ -260,7 +493,16 @@ fn parse_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
     out
 }
 
-fn decode_image_file(path: &Path) -> Result<ImageData, String> {
+pub fn decode_image_file(path: &Path) -> Result<ImageData, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("Could not stat image file: {e}"))?;
+    if meta.len() > MAX_RAW_INPUT_BYTES as u64 {
+        return Err(format!(
+            "Image file ({} MiB) exceeds {} MiB limit",
+            meta.len() / (1024 * 1024),
+            MAX_RAW_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -271,18 +513,19 @@ fn decode_image_file(path: &Path) -> Result<ImageData, String> {
         let file = File::open(path).map_err(|e| format!("Could not open GIF: {e}"))?;
         let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))
             .map_err(|e| format!("Invalid GIF: {e}"))?;
+        let (gw, gh) = decoder.dimensions();
+        validate_image_dimensions(gw, gh, 4)?;
         let mut frames = decoder.into_frames();
         let first = frames
             .next()
             .ok_or_else(|| "GIF contains no frames".to_string())?
             .map_err(|e| format!("Could not decode GIF frame: {e}"))?;
         if frames.next().is_some() {
-            return Err(
-                "Skipped animated GIF (WebPShot only converts static images).".to_string(),
-            );
+            return Err("Skipped animated GIF (WebPShot only converts static images).".to_string());
         }
         let buf = first.into_buffer();
         let (w, h) = buf.dimensions();
+        validate_image_dimensions(w, h, 4)?;
         let pixels = compact_rgba_if_opaque(buf.as_raw());
         return Ok(ImageData {
             width: w,
@@ -291,13 +534,28 @@ fn decode_image_file(path: &Path) -> Result<ImageData, String> {
         });
     }
 
-    let reader = ImageReader::open(path)
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_WEBP_DIM);
+    limits.max_image_height = Some(MAX_WEBP_DIM);
+    limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
+
+    let mut reader = ImageReader::open(path)
         .map_err(|e| format!("Could not open image file: {e}"))?
         .with_guessed_format()
         .map_err(|e| format!("Could not detect image format: {e}"))?;
+    reader.limits(limits);
+
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| format!("Unsupported image file: {e}"))?;
+    let (dw, dh) = decoder.dimensions();
+    let bpp = if decoder.color_type().has_alpha() {
+        4
+    } else {
+        3
+    };
+    validate_image_dimensions(dw, dh, bpp)?;
+
     let orientation = decoder.orientation().ok();
     let mut dyn_img = DynamicImage::from_decoder(decoder)
         .map_err(|e| format!("Could not decode image file: {e}"))?;
@@ -308,9 +566,11 @@ fn decode_image_file(path: &Path) -> Result<ImageData, String> {
     let w = dyn_img.width();
     let h = dyn_img.height();
     let pixels = if dyn_img.color().has_alpha() {
+        validate_image_dimensions(w, h, 4)?;
         let rgba = dyn_img.into_rgba8();
         compact_rgba_if_opaque(rgba.as_raw())
     } else {
+        validate_image_dimensions(w, h, 3)?;
         Pixels::Rgb(dyn_img.into_rgb8().into_raw())
     };
 
@@ -321,35 +581,37 @@ fn decode_image_file(path: &Path) -> Result<ImageData, String> {
     })
 }
 
-fn read_global_bytes(fmt: u32) -> Option<Vec<u8>> {
-    unsafe {
-        let handle = GetClipboardData(fmt);
-        if handle.is_null() {
-            return None;
-        }
-        let size = GlobalSize(handle);
-        if size == 0 {
-            return None;
-        }
-        let ptr = GlobalLock(handle);
-        if ptr.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
-        GlobalUnlock(handle);
-        Some(bytes)
+pub fn decode_png(data: &[u8]) -> Result<ImageData, String> {
+    if data.len() > MAX_RAW_INPUT_BYTES {
+        return Err("PNG data exceeds raw buffer limit".to_string());
     }
-}
-
-fn decode_png(data: &[u8]) -> Result<ImageData, String> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    let limits = png::Limits {
+        bytes: MAX_DECODED_BYTES,
+    };
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(data), limits);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("PNG decode header failed: {e}"))?;
+
+    let (out_color, _) = reader.output_color_type();
+    let header_w = reader.info().width;
+    let header_h = reader.info().height;
+    let out_bpp = match out_color {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Grayscale => 3,
+        png::ColorType::GrayscaleAlpha => 4,
+        other => return Err(format!("Unsupported expanded PNG color type: {other:?}")),
+    };
+    validate_image_dimensions(header_w, header_h, out_bpp)?;
+
     let buf_size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG output buffer size overflow".to_string())?;
+    if buf_size > MAX_DECODED_BYTES {
+        return Err("PNG decoded frame exceeds memory budget".to_string());
+    }
     let mut buf = vec![0u8; buf_size];
     let info = reader
         .next_frame(&mut buf)
@@ -358,21 +620,37 @@ fn decode_png(data: &[u8]) -> Result<ImageData, String> {
     let w = info.width;
     let h = info.height;
 
+    let raw_bpp = match info.color_type {
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        other => return Err(format!("Unsupported expanded PNG color type: {other:?}")),
+    };
+    let expected_raw = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(raw_bpp))
+        .ok_or_else(|| "PNG pixel count overflow".to_string())?;
+    if bytes.len() < expected_raw {
+        return Err("Truncated PNG frame data".to_string());
+    }
+
     let pixels = match info.color_type {
-        png::ColorType::Rgb => Pixels::Rgb(bytes.to_vec()),
-        png::ColorType::Rgba => compact_rgba_if_opaque(bytes),
+        png::ColorType::Rgb => Pixels::Rgb(bytes[..expected_raw].to_vec()),
+        png::ColorType::Rgba => compact_rgba_if_opaque(&bytes[..expected_raw]),
         png::ColorType::Grayscale => {
-            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-            for &g in bytes {
+            let rgb_bytes = validate_image_dimensions(w, h, 3)?;
+            let mut rgb = Vec::with_capacity(rgb_bytes);
+            for &g in &bytes[..expected_raw] {
                 rgb.extend_from_slice(&[g, g, g]);
             }
             Pixels::Rgb(rgb)
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-            for chunk in bytes.chunks_exact(2) {
-                let g = chunk[0];
-                let a = chunk[1];
+            let rgba_bytes = validate_image_dimensions(w, h, 4)?;
+            let mut rgba = Vec::with_capacity(rgba_bytes);
+            let (pairs, _) = bytes[..expected_raw].as_chunks::<2>();
+            for &[g, a] in pairs {
                 rgba.extend_from_slice(&[g, g, g, a]);
             }
             compact_rgba_if_opaque(&rgba)
@@ -387,9 +665,21 @@ fn decode_png(data: &[u8]) -> Result<ImageData, String> {
     })
 }
 
-fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlphaMode {
+    None,
+    /// Alpha mask explicitly declared in the BITMAPV4/V5 header. Must preserve zero & partial alpha.
+    Explicit(u32),
+    /// Ambiguous 32-bit V4/V5 `BI_RGB` header with `bV5AlphaMask == 0`; ignore all-zero GDI padding.
+    HeuristicHighByte,
+}
+
+pub fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
     if data.len() < 40 {
         return Err("DIB too small".to_string());
+    }
+    if data.len() > MAX_RAW_INPUT_BYTES {
+        return Err("DIB exceeds raw buffer limit".to_string());
     }
     let bi_size = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
     if bi_size < 40 || bi_size > data.len() {
@@ -401,16 +691,22 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
     let compression = u32::from_le_bytes(data[16..20].try_into().unwrap());
     let clr_used = u32::from_le_bytes(data[32..36].try_into().unwrap()) as usize;
 
-    if width <= 0 || height_raw == 0 {
+    if width <= 0 || height_raw == 0 || height_raw == i32::MIN {
         return Err("Invalid DIB dimensions".to_string());
     }
     let w = width as u32;
     let top_down = height_raw < 0;
     let h = height_raw.unsigned_abs();
 
-    let mut pixel_offset = bi_size + clr_used * 4;
-    let (mut r_mask, mut g_mask, mut b_mask, mut a_mask) =
-        (0x00FF0000u32, 0x0000FF00u32, 0x000000FFu32, 0x00000000u32);
+    let palette_bytes = clr_used
+        .checked_mul(4)
+        .ok_or_else(|| "DIB palette size overflow".to_string())?;
+    let mut pixel_offset = bi_size
+        .checked_add(palette_bytes)
+        .ok_or_else(|| "DIB pixel offset overflow".to_string())?;
+
+    let (mut r_mask, mut g_mask, mut b_mask) = (0x00FF0000u32, 0x0000FF00u32, 0x000000FFu32);
+    let mut alpha_mode = AlphaMode::None;
 
     if compression == BI_BITFIELDS {
         if bi_size == 40 {
@@ -420,19 +716,29 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
             r_mask = u32::from_le_bytes(data[40..44].try_into().unwrap());
             g_mask = u32::from_le_bytes(data[44..48].try_into().unwrap());
             b_mask = u32::from_le_bytes(data[48..52].try_into().unwrap());
-            pixel_offset += 12;
+            pixel_offset = pixel_offset
+                .checked_add(12)
+                .ok_or_else(|| "DIB BITFIELDS offset overflow".to_string())?;
         } else if bi_size >= 56 {
             r_mask = u32::from_le_bytes(data[40..44].try_into().unwrap());
             g_mask = u32::from_le_bytes(data[44..48].try_into().unwrap());
             b_mask = u32::from_le_bytes(data[48..52].try_into().unwrap());
-            a_mask = u32::from_le_bytes(data[52..56].try_into().unwrap());
+            let explicit_a = u32::from_le_bytes(data[52..56].try_into().unwrap());
+            if explicit_a != 0 {
+                alpha_mode = AlphaMode::Explicit(explicit_a);
+            }
+        } else {
+            return Err("Invalid BITFIELDS DIB header size".to_string());
+        }
+        if r_mask == 0 || g_mask == 0 || b_mask == 0 {
+            return Err("Invalid zero channel mask in BITFIELDS DIB".to_string());
         }
     } else if compression == BI_RGB && bi_size >= 56 {
-        // BITMAPV4/V5 with BI_RGB can still specify an alpha mask
-        a_mask = u32::from_le_bytes(data[52..56].try_into().unwrap());
-        if a_mask == 0 && bit_count == 32 && bi_size >= 108 {
-            // Some apps leave bV5AlphaMask = 0 even with 32bpp RGBA; we probe alpha below
-            a_mask = 0xFF000000;
+        let explicit_a = u32::from_le_bytes(data[52..56].try_into().unwrap());
+        if explicit_a != 0 {
+            alpha_mode = AlphaMode::Explicit(explicit_a);
+        } else if bit_count == 32 && bi_size >= 108 {
+            alpha_mode = AlphaMode::HeuristicHighByte;
         }
     }
 
@@ -440,9 +746,13 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
     if bi_size >= 124 {
         let profile_data = u32::from_le_bytes(data[112..116].try_into().unwrap()) as usize;
         let profile_size = u32::from_le_bytes(data[116..120].try_into().unwrap()) as usize;
-        if profile_data == bi_size && profile_size > 0 && pixel_offset + profile_size <= data.len()
-        {
-            pixel_offset += profile_size;
+        if profile_data == bi_size && profile_size > 0 {
+            let next = pixel_offset
+                .checked_add(profile_size)
+                .ok_or_else(|| "DIB ICC profile offset overflow".to_string())?;
+            if next <= data.len() {
+                pixel_offset = next;
+            }
         }
     }
 
@@ -453,19 +763,30 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
 
     match (bit_count, compression) {
         (24, BI_RGB) => {
-            let stride = ((w as usize * 3) + 3) & !3;
-            if src.len() < stride * h as usize {
+            let out_bytes = validate_image_dimensions(w, h, 3)?;
+            let unpadded = (w as usize)
+                .checked_mul(3)
+                .ok_or_else(|| "24-bit DIB row overflow".to_string())?;
+            let stride = unpadded
+                .checked_add(3)
+                .map(|v| v & !3)
+                .ok_or_else(|| "24-bit DIB stride overflow".to_string())?;
+            let needed = stride
+                .checked_mul(h as usize)
+                .ok_or_else(|| "24-bit DIB size overflow".to_string())?;
+            if src.len() < needed {
                 return Err("Truncated 24-bit DIB".to_string());
             }
-            let mut rgb = vec![0u8; (w * h * 3) as usize];
+
+            let mut rgb = vec![0u8; out_bytes];
             for y in 0..h as usize {
                 let src_y = if top_down { y } else { h as usize - 1 - y };
-                let row = &src[src_y * stride..src_y * stride + w as usize * 3];
-                let dst_row = &mut rgb[y * w as usize * 3..(y + 1) * w as usize * 3];
-                for x in 0..w as usize {
-                    dst_row[x * 3] = row[x * 3 + 2];
-                    dst_row[x * 3 + 1] = row[x * 3 + 1];
-                    dst_row[x * 3 + 2] = row[x * 3];
+                let row = &src[src_y * stride..src_y * stride + unpadded];
+                let dst_row = &mut rgb[y * unpadded..(y + 1) * unpadded];
+                let (src_px, _) = row.as_chunks::<3>();
+                let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+                for (&[b, g, r], dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                    *dst = [r, g, b];
                 }
             }
             Ok(ImageData {
@@ -475,11 +796,18 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
             })
         }
         (32, BI_RGB) | (32, BI_BITFIELDS) => {
-            let stride = w as usize * 4;
-            if src.len() < stride * h as usize {
+            let out_bytes = validate_image_dimensions(w, h, 4)?;
+            let stride = (w as usize)
+                .checked_mul(4)
+                .ok_or_else(|| "32-bit DIB stride overflow".to_string())?;
+            let needed = stride
+                .checked_mul(h as usize)
+                .ok_or_else(|| "32-bit DIB size overflow".to_string())?;
+            if src.len() < needed {
                 return Err("Truncated 32-bit DIB".to_string());
             }
-            let mut rgba = vec![0u8; (w * h * 4) as usize];
+
+            let mut rgba = vec![0u8; out_bytes];
             let mut any_nonzero_alpha = false;
             let mut any_nonopaque_alpha = false;
 
@@ -487,15 +815,17 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
                 let src_y = if top_down { y } else { h as usize - 1 - y };
                 let row = &src[src_y * stride..(src_y + 1) * stride];
                 let dst_row = &mut rgba[y * stride..(y + 1) * stride];
-                for x in 0..w as usize {
-                    let px = u32::from_le_bytes(row[x * 4..x * 4 + 4].try_into().unwrap());
+                let (src_px, _) = row.as_chunks::<4>();
+                let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+                for (&raw_px, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                    let px = u32::from_le_bytes(raw_px);
                     let r = extract_channel(px, r_mask);
                     let g = extract_channel(px, g_mask);
                     let b = extract_channel(px, b_mask);
-                    let a = if a_mask != 0 {
-                        extract_channel(px, a_mask)
-                    } else {
-                        255
+                    let a = match alpha_mode {
+                        AlphaMode::Explicit(mask) => extract_channel(px, mask),
+                        AlphaMode::HeuristicHighByte => extract_channel(px, 0xFF000000),
+                        AlphaMode::None => 255,
                     };
                     if a != 0 {
                         any_nonzero_alpha = true;
@@ -503,15 +833,19 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
                     if a != 255 {
                         any_nonopaque_alpha = true;
                     }
-                    dst_row[x * 4] = r;
-                    dst_row[x * 4 + 1] = g;
-                    dst_row[x * 4 + 2] = b;
-                    dst_row[x * 4 + 3] = a;
+                    *dst = [r, g, b, a];
                 }
             }
 
-            // If all alpha bytes are 0 (uninitialized GDI alpha) or all 255, treat as opaque RGB
-            let pixels = if a_mask != 0 && any_nonzero_alpha && any_nonopaque_alpha {
+            let keep_alpha = match alpha_mode {
+                // Explicit mask: preserve transparency even if every pixel has alpha == 0
+                AlphaMode::Explicit(_) => any_nonopaque_alpha,
+                // Ambiguous GDI header: ignore all-zero padding bytes
+                AlphaMode::HeuristicHighByte => any_nonzero_alpha && any_nonopaque_alpha,
+                AlphaMode::None => false,
+            };
+
+            let pixels = if keep_alpha {
                 Pixels::Rgba(rgba)
             } else {
                 rgba_to_rgb(&rgba)
@@ -529,7 +863,9 @@ fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
     }
 }
 
-fn read_hbitmap(hbmp: HBITMAP) -> Option<ImageData> {
+fn read_hbitmap(hbmp: HBITMAP) -> Result<ImageData, String> {
+    // SAFETY: Caller holds open clipboard; `hbmp` is read synchronously into an owned buffer and
+    // temporary memory DC is always deleted before returning.
     unsafe {
         let mut bm: BITMAP = std::mem::zeroed();
         if GetObjectW(
@@ -538,17 +874,19 @@ fn read_hbitmap(hbmp: HBITMAP) -> Option<ImageData> {
             (&mut bm as *mut BITMAP).cast(),
         ) == 0
         {
-            return None;
+            return Err("Could not inspect clipboard bitmap".to_string());
         }
         if bm.bmWidth <= 0 || bm.bmHeight <= 0 {
-            return None;
+            return Err("Clipboard bitmap has invalid dimensions".to_string());
         }
         let w = bm.bmWidth as u32;
         let h = bm.bmHeight as u32;
+        let bgra_bytes = validate_image_dimensions(w, h, 4)?;
+        let rgb_bytes = validate_image_dimensions(w, h, 3)?;
 
         let hdc = CreateCompatibleDC(std::ptr::null_mut());
         if hdc.is_null() {
-            return None;
+            return Err("CreateCompatibleDC failed for clipboard bitmap".to_string());
         }
 
         let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -562,7 +900,7 @@ fn read_hbitmap(hbmp: HBITMAP) -> Option<ImageData> {
             ..std::mem::zeroed()
         };
 
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; bgra_bytes];
         let lines = GetDIBits(
             hdc,
             hbmp,
@@ -573,17 +911,16 @@ fn read_hbitmap(hbmp: HBITMAP) -> Option<ImageData> {
             DIB_RGB_COLORS,
         );
         DeleteDC(hdc);
-        if lines == 0 {
-            return None;
+        if lines != h as i32 {
+            return Err("Partial or failed GetDIBits read on clipboard bitmap".to_string());
         }
 
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for px in bgra.chunks_exact(4) {
-            rgb.push(px[2]);
-            rgb.push(px[1]);
-            rgb.push(px[0]);
+        let mut rgb = Vec::with_capacity(rgb_bytes);
+        let (pixels, _) = bgra.as_chunks::<4>();
+        for &[b, g, r, _] in pixels {
+            rgb.extend_from_slice(&[r, g, b]);
         }
-        Some(ImageData {
+        Ok(ImageData {
             width: w,
             height: h,
             pixels: Pixels::Rgb(rgb),
@@ -596,19 +933,18 @@ fn extract_channel(px: u32, mask: u32) -> u8 {
         return 0;
     }
     let shift = mask.trailing_zeros();
-    let max_val = mask >> shift;
-    let v = (px & mask) >> shift;
+    let max_val = (mask >> shift) as u64;
+    let v = ((px & mask) >> shift) as u64;
     if max_val == 255 {
         v as u8
-    } else if max_val > 0 {
-        ((v * 255 + max_val / 2) / max_val) as u8
     } else {
-        0
+        (v * 255 + max_val / 2).checked_div(max_val).unwrap_or(0) as u8
     }
 }
 
 fn compact_rgba_if_opaque(rgba: &[u8]) -> Pixels {
-    let has_transparency = rgba.chunks_exact(4).any(|px| px[3] < 255);
+    let (chunks, _) = rgba.as_chunks::<4>();
+    let has_transparency = chunks.iter().any(|px| px[3] < 255);
     if has_transparency {
         Pixels::Rgba(rgba.to_vec())
     } else {
@@ -617,11 +953,10 @@ fn compact_rgba_if_opaque(rgba: &[u8]) -> Pixels {
 }
 
 fn rgba_to_rgb(rgba: &[u8]) -> Pixels {
-    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
-    for px in rgba.chunks_exact(4) {
-        rgb.push(px[0]);
-        rgb.push(px[1]);
-        rgb.push(px[2]);
+    let (chunks, _) = rgba.as_chunks::<4>();
+    let mut rgb = Vec::with_capacity(chunks.len() * 3);
+    for &[r, g, b, _] in chunks {
+        rgb.extend_from_slice(&[r, g, b]);
     }
     Pixels::Rgb(rgb)
 }
@@ -629,6 +964,34 @@ fn rgba_to_rgb(rgba: &[u8]) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webp_enc::encode_best_webp;
+    use libwebp_sys as webp;
+
+    fn make_dibv5_32(
+        width: i32,
+        height: i32,
+        compression: u32,
+        alpha_mask: u32,
+        pixels_le: &[u32],
+    ) -> Vec<u8> {
+        let header_size = 124usize;
+        let mut dib = vec![0u8; header_size + pixels_le.len() * 4];
+        dib[0..4].copy_from_slice(&(header_size as u32).to_le_bytes());
+        dib[4..8].copy_from_slice(&width.to_le_bytes());
+        dib[8..12].copy_from_slice(&height.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&compression.to_le_bytes());
+        dib[40..44].copy_from_slice(&0x00FF0000u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x000000FFu32.to_le_bytes());
+        dib[52..56].copy_from_slice(&alpha_mask.to_le_bytes());
+        for (i, &px) in pixels_le.iter().enumerate() {
+            let off = header_size + i * 4;
+            dib[off..off + 4].copy_from_slice(&px.to_le_bytes());
+        }
+        dib
+    }
 
     #[test]
     fn hdrop_payload_structure() {
@@ -636,36 +999,154 @@ mod tests {
         let payload = build_hdrop_payload(p);
         assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(payload[16..20].try_into().unwrap()), 1);
-        // Ends with UTF-16 double null (4 zero bytes)
         assert_eq!(&payload[payload.len() - 4..], &[0, 0, 0, 0]);
     }
 
     #[test]
     fn decodes_bottom_up_24bit_dib() {
-        // 2x2 bottom-up 24-bit DIB (row stride padded to 8 bytes)
         let mut dib = vec![0u8; 40 + 16];
         dib[0..4].copy_from_slice(&40u32.to_le_bytes());
         dib[4..8].copy_from_slice(&2i32.to_le_bytes());
         dib[8..12].copy_from_slice(&2i32.to_le_bytes());
         dib[12..14].copy_from_slice(&1u16.to_le_bytes());
         dib[14..16].copy_from_slice(&24u16.to_le_bytes());
-        // Bottom row (y=1): blue (B=255,G=0,R=0), green (0,255,0)
         dib[40..46].copy_from_slice(&[255, 0, 0, 0, 255, 0]);
-        // Top row (y=0): red (0,0,255), white (255,255,255)
         dib[48..54].copy_from_slice(&[0, 0, 255, 255, 255, 255]);
 
         let img = decode_dib(&dib).expect("decode 24-bit DIB");
-        assert_eq!(img.width, 2);
-        assert_eq!(img.height, 2);
+        assert_eq!((img.width, img.height), (2, 2));
         match img.pixels {
             Pixels::Rgb(rgb) => {
-                assert_eq!(&rgb[0..3], &[255, 0, 0]); // top-left red
-                assert_eq!(&rgb[3..6], &[255, 255, 255]); // top-right white
-                assert_eq!(&rgb[6..9], &[0, 0, 255]); // bottom-left blue
-                assert_eq!(&rgb[9..12], &[0, 255, 0]); // bottom-right green
+                assert_eq!(&rgb[0..3], &[255, 0, 0]);
+                assert_eq!(&rgb[3..6], &[255, 255, 255]);
+                assert_eq!(&rgb[6..9], &[0, 0, 255]);
+                assert_eq!(&rgb[9..12], &[0, 255, 0]);
             }
             _ => panic!("expected RGB"),
         }
+    }
+
+    #[test]
+    fn r6_preserves_explicit_zero_alpha_through_webp_roundtrip() {
+        // 1x1 32-bit DIBV5 with BI_BITFIELDS, alpha mask 0xFF000000 and pixel 0x00FF0000
+        let dib = make_dibv5_32(1, -1, BI_BITFIELDS, 0xFF000000, &[0x00FF0000]);
+        let img = decode_dib(&dib).expect("decode explicit transparent DIBV5");
+        match &img.pixels {
+            Pixels::Rgba(rgba) => {
+                assert_eq!(rgba.as_slice(), &[255, 0, 0, 0]);
+            }
+            Pixels::Rgb(_) => panic!("explicit alpha=0 must NOT be flattened to opaque RGB"),
+        }
+
+        let encoded = encode_best_webp(&img, 90, 1).expect("encode transparent webp");
+        unsafe {
+            let mut dw = 0;
+            let mut dh = 0;
+            let decoded = webp::WebPDecodeRGBA(
+                encoded.bytes.as_ptr(),
+                encoded.bytes.len(),
+                &mut dw,
+                &mut dh,
+            );
+            assert!(!decoded.is_null());
+            assert_eq!((dw, dh), (1, 1));
+            let px = std::slice::from_raw_parts(decoded, 4);
+            assert_eq!(px[3], 0, "decoded WebP alpha must remain 0");
+            webp::WebPFree(decoded.cast());
+        }
+    }
+
+    #[test]
+    fn r6_mixed_opaque_and_maskless_dib_cases() {
+        // Mixed alpha with explicit mask
+        let mixed = make_dibv5_32(
+            3,
+            -1,
+            BI_BITFIELDS,
+            0xFF000000,
+            &[0x00FF0000, 0x8000FF00, 0xFF0000FF],
+        );
+        match decode_dib(&mixed).unwrap().pixels {
+            Pixels::Rgba(rgba) => {
+                assert_eq!(rgba[3], 0);
+                assert_eq!(rgba[7], 128);
+                assert_eq!(rgba[11], 255);
+            }
+            _ => panic!("expected RGBA"),
+        }
+
+        // Fully opaque explicit mask -> compacts to RGB
+        let opaque = make_dibv5_32(1, -1, BI_BITFIELDS, 0xFF000000, &[0xFF112233]);
+        assert!(matches!(
+            decode_dib(&opaque).unwrap().pixels,
+            Pixels::Rgb(_)
+        ));
+
+        // Maskless BI_RGB V5 with all-zero GDI padding -> treated as opaque RGB
+        let padded = make_dibv5_32(2, -1, BI_RGB, 0, &[0x00FF0000, 0x0000FF00]);
+        assert!(matches!(
+            decode_dib(&padded).unwrap().pixels,
+            Pixels::Rgb(_)
+        ));
+    }
+
+    #[test]
+    fn r5_rejects_oversized_and_truncated_dib_and_png_headers() {
+        // DIB with width > 16383 (header only, no huge allocation!)
+        let mut big_dib = vec![0u8; 40];
+        big_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        big_dib[4..8].copy_from_slice(&16384i32.to_le_bytes());
+        big_dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        big_dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        assert!(decode_dib(&big_dib).is_err());
+
+        // DIB with height == i32::MIN
+        let mut min_dib = big_dib.clone();
+        min_dib[4..8].copy_from_slice(&4i32.to_le_bytes());
+        min_dib[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
+        assert!(decode_dib(&min_dib).is_err());
+
+        // DIB with zero dimensions
+        let mut zero_dib = big_dib.clone();
+        zero_dib[4..8].copy_from_slice(&0i32.to_le_bytes());
+        assert!(decode_dib(&zero_dib).is_err());
+
+        // Truncated 24-bit DIB
+        let mut trunc_dib = vec![0u8; 44];
+        trunc_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        trunc_dib[4..8].copy_from_slice(&10i32.to_le_bytes());
+        trunc_dib[8..12].copy_from_slice(&10i32.to_le_bytes());
+        trunc_dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        assert!(decode_dib(&trunc_dib).is_err());
+
+        // Oversized PNG IHDR header (16384x1) rejected before frame allocation
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&16384u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        fake_png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&ihdr);
+        let crc = crc32_simple(&[b"IHDR".as_slice(), ihdr.as_slice()].concat());
+        fake_png.extend_from_slice(&crc.to_be_bytes());
+        assert!(decode_png(&fake_png).is_err());
+    }
+
+    #[test]
+    fn r2_malformed_png_requests_dib_fallback() {
+        let outcome = decode_snapshot_payload(
+            RawClipboardPayload::Png {
+                bytes: b"not a real png".to_vec(),
+                has_fallback: true,
+            },
+            0,
+        );
+        assert!(matches!(
+            outcome,
+            DecodeClipboardOutcome::NeedsFallback { next_stage: 1 }
+        ));
     }
 
     #[test]
@@ -679,12 +1160,10 @@ mod tests {
             w.write_image_data(&[10, 20, 30, 128, 40, 50, 60, 255])
                 .unwrap();
         }
-        // Windows GlobalSize rounds up heap allocations with trailing zero bytes
         png_bytes.extend_from_slice(&[0u8; 24]);
 
         let img = decode_png(&png_bytes).expect("decode padded PNG");
-        assert_eq!(img.width, 2);
-        assert_eq!(img.height, 1);
+        assert_eq!((img.width, img.height), (2, 1));
         match img.pixels {
             Pixels::Rgba(rgba) => {
                 assert_eq!(rgba, vec![10, 20, 30, 128, 40, 50, 60, 255]);
@@ -703,10 +1182,10 @@ mod tests {
 
     #[test]
     fn decodes_jpeg_and_bmp_and_rejects_animated_gif() {
-        let dir = std::env::temp_dir().join("webpshot_unit_tests");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("webpshot_img_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
 
-        // 1. JPEG
         let jpg_path = dir.join("sample.jpg");
         let rgb_img = image::RgbImage::from_fn(8, 6, |x, y| {
             image::Rgb([(x * 30) as u8, (y * 40) as u8, 180])
@@ -716,13 +1195,11 @@ mod tests {
         assert_eq!((decoded_jpg.width, decoded_jpg.height), (8, 6));
         assert!(matches!(decoded_jpg.pixels, Pixels::Rgb(_)));
 
-        // 2. BMP
         let bmp_path = dir.join("sample.bmp");
         rgb_img.save(&bmp_path).expect("save bmp");
         let decoded_bmp = decode_image_file(&bmp_path).expect("decode bmp");
         assert_eq!((decoded_bmp.width, decoded_bmp.height), (8, 6));
 
-        // 3. Static 1-frame GIF -> succeeds
         let static_gif = dir.join("static.gif");
         {
             let f = File::create(&static_gif).unwrap();
@@ -737,7 +1214,6 @@ mod tests {
         let decoded_gif = decode_image_file(&static_gif).expect("decode static gif");
         assert_eq!((decoded_gif.width, decoded_gif.height), (4, 4));
 
-        // 4. Animated 2-frame GIF -> cleanly skipped
         let anim_gif = dir.join("anim.gif");
         {
             let f = File::create(&anim_gif).unwrap();
@@ -757,6 +1233,21 @@ mod tests {
         let err = decode_image_file(&anim_gif).unwrap_err();
         assert!(err.contains("animated GIF"), "unexpected error: {err}");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn crc32_simple(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
     }
 }

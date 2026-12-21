@@ -1,8 +1,8 @@
+use crate::clipboard;
 use crate::util::to_wide;
-use crate::webp_enc::{ImageData, Pixels};
+use crate::webp_enc::{ImageData, Pixels, validate_image_dimensions};
 use std::cell::RefCell;
 use std::ffi::c_void;
-use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -10,11 +10,11 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC,
-    DeleteObject, EndPaint, FF_SWISS, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
-    HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, EndPaint, FF_SWISS, FillRect, GdiFlush, GetDC, GetMonitorInfoW,
+    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect,
+    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -24,18 +24,26 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
     GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IDC_CROSS,
-    IsIconic, IsWindowVisible, LoadCursorW, MSG, RegisterClassW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CAPTURECHANGED,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IDC_CROSS, IsIconic, IsWindowVisible, LoadCursorW, MSG,
+    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_SHOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
+use windows_sys::core::BOOL;
 
 const OVERLAY_CLASS: &str = "WebPShotOverlayClass";
 const DRAG_THRESHOLD: i32 = 5;
 const MIN_CAPTURE_PX: i32 = 4;
+const HINT_TEXT: &str = "Drag to crop  \u{00B7}  F for full monitor  \u{00B7}  Esc to cancel";
+
+pub struct CaptureSelection {
+    pub image: ImageData,
+    /// Clipboard sequence sampled at selection confirmation before dispatching async encoding.
+    pub clipboard_seq: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LocalRect {
@@ -54,6 +62,10 @@ impl LocalRect {
         (self.bottom - self.top).max(0)
     }
 
+    fn is_empty(self) -> bool {
+        self.right <= self.left || self.bottom <= self.top
+    }
+
     fn contains(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
@@ -66,6 +78,189 @@ impl LocalRect {
             bottom: y0.max(y1),
         }
     }
+
+    fn clamp_to_bounds(self, w: i32, h: i32) -> Self {
+        Self {
+            left: self.left.clamp(0, w),
+            top: self.top.clamp(0, h),
+            right: self.right.clamp(0, w),
+            bottom: self.bottom.clamp(0, h),
+        }
+    }
+
+    fn expand(self, pad: i32, w: i32, h: i32) -> Self {
+        Self {
+            left: (self.left - pad).max(0),
+            top: (self.top - pad).max(0),
+            right: (self.right + pad).min(w),
+            bottom: (self.bottom + pad).min(h),
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        }
+    }
+
+    fn to_win_rect(self) -> RECT {
+        RECT {
+            left: self.left,
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
+        }
+    }
+}
+
+/// RAII wrapper for `GetDC(NULL)` so every early return releases the screen DC cleanly.
+struct ScreenDcGuard(HDC);
+
+impl ScreenDcGuard {
+    fn acquire() -> Result<Self, String> {
+        // SAFETY: Passing null acquires the entire virtual screen DC.
+        let hdc = unsafe { GetDC(std::ptr::null_mut()) };
+        if hdc.is_null() {
+            Err("GetDC(screen) failed".to_string())
+        } else {
+            Ok(Self(hdc))
+        }
+    }
+}
+
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was acquired from `GetDC(NULL)`.
+        unsafe {
+            ReleaseDC(std::ptr::null_mut(), self.0);
+        }
+    }
+}
+
+/// RAII wrapper for a top-down 32-bit BGRA DIB section + memory DC.
+struct DibSurface {
+    hdc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    byte_len: usize,
+}
+
+impl DibSurface {
+    fn create(hdc_ref: HDC, width: i32, height: i32) -> Result<Self, String> {
+        let byte_len = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Screen capture buffer size overflow".to_string())?;
+
+        // SAFETY: Creating a compatible DC and 32-bit top-down DIB section; cleaned up on any failure.
+        unsafe {
+            let hdc = CreateCompatibleDC(hdc_ref);
+            if hdc.is_null() {
+                return Err("CreateCompatibleDC failed".to_string());
+            }
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // top-down scanlines
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp =
+                CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp as HGDIOBJ);
+                }
+                DeleteDC(hdc);
+                return Err("CreateDIBSection failed".to_string());
+            }
+            let old = SelectObject(hdc, bmp as HGDIOBJ);
+            if old.is_null() {
+                DeleteObject(bmp as HGDIOBJ);
+                DeleteDC(hdc);
+                return Err("SelectObject(DIB) failed".to_string());
+            }
+            Ok(Self {
+                hdc,
+                bmp,
+                old,
+                bits: bits.cast::<u8>(),
+                byte_len,
+            })
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `bits` points to `byte_len` valid bytes owned by `self.bmp` until Drop.
+        unsafe { std::slice::from_raw_parts(self.bits, self.byte_len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: Exclusive `&mut self` guarantees unique access to `self.bmp`'s DIB memory.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.byte_len) }
+    }
+}
+
+impl Drop for DibSurface {
+    fn drop(&mut self) {
+        // SAFETY: Restores previous bitmap before deleting owned bitmap and DC.
+        unsafe {
+            SelectObject(self.hdc, self.old);
+            DeleteObject(self.bmp as HGDIOBJ);
+            DeleteDC(self.hdc);
+        }
+    }
+}
+
+/// RAII wrapper for a compatible bitmap + memory DC used as the overlay backbuffer.
+struct BackBuffer {
+    hdc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl BackBuffer {
+    fn create(hdc_ref: HDC, width: i32, height: i32) -> Result<Self, String> {
+        // SAFETY: Creates compatible DC and bitmap; cleans up on any partial failure.
+        unsafe {
+            let hdc = CreateCompatibleDC(hdc_ref);
+            if hdc.is_null() {
+                return Err("CreateCompatibleDC(backbuffer) failed".to_string());
+            }
+            let bmp = CreateCompatibleBitmap(hdc_ref, width, height);
+            if bmp.is_null() {
+                DeleteDC(hdc);
+                return Err("CreateCompatibleBitmap(backbuffer) failed".to_string());
+            }
+            let old = SelectObject(hdc, bmp as HGDIOBJ);
+            if old.is_null() {
+                DeleteObject(bmp as HGDIOBJ);
+                DeleteDC(hdc);
+                return Err("SelectObject(backbuffer) failed".to_string());
+            }
+            Ok(Self { hdc, bmp, old })
+        }
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        // SAFETY: Restores prior object before deleting owned bitmap and DC.
+        unsafe {
+            SelectObject(self.hdc, self.old);
+            DeleteObject(self.bmp as HGDIOBJ);
+            DeleteDC(self.hdc);
+        }
+    }
 }
 
 struct CapturedScreen {
@@ -73,128 +268,71 @@ struct CapturedScreen {
     vy: i32,
     width: i32,
     height: i32,
-    hdc_bright: HDC,
-    bmp_bright: HBITMAP,
-    old_bright: HGDIOBJ,
-    bright_bits: *const u8,
-    hdc_dim: HDC,
-    bmp_dim: HBITMAP,
-    old_dim: HGDIOBJ,
-    hdc_back: HDC,
-    bmp_back: HBITMAP,
-    old_back: HGDIOBJ,
+    bright: DibSurface,
+    dim: DibSurface,
+    back: BackBuffer,
 }
 
 impl CapturedScreen {
     fn grab_all_monitors() -> Result<Self, String> {
-        unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if width <= 0 || height <= 0 {
-                return Err("Virtual screen has zero dimensions".to_string());
-            }
+        let (vx, vy, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        if width <= 0 || height <= 0 {
+            return Err("Virtual screen has zero dimensions".to_string());
+        }
 
-            let hdc_screen = GetDC(std::ptr::null_mut());
-            if hdc_screen.is_null() {
-                return Err("GetDC(screen) failed".to_string());
-            }
+        let screen_dc = ScreenDcGuard::acquire()?;
+        let bright = DibSurface::create(screen_dc.0, width, height)?;
 
-            let (hdc_bright, bmp_bright, old_bright, bright_ptr) =
-                match create_topdown_dib(hdc_screen, width, height) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        ReleaseDC(std::ptr::null_mut(), hdc_screen);
-                        return Err(e);
-                    }
-                };
-
-            let blt_ok = BitBlt(
-                hdc_bright,
+        // SAFETY: `bright.hdc` and `screen_dc.0` are live DCs covering `(vx, vy, width, height)`.
+        let blt_ok = unsafe {
+            BitBlt(
+                bright.hdc,
                 0,
                 0,
                 width,
                 height,
-                hdc_screen,
+                screen_dc.0,
                 vx,
                 vy,
                 SRCCOPY | CAPTUREBLT,
-            );
-            if blt_ok == 0 {
-                SelectObject(hdc_bright, old_bright);
-                DeleteObject(bmp_bright as HGDIOBJ);
-                DeleteDC(hdc_bright);
-                ReleaseDC(std::ptr::null_mut(), hdc_screen);
-                return Err("BitBlt screen capture failed".to_string());
-            }
-
-            let (hdc_dim, bmp_dim, old_dim, dim_ptr) =
-                match create_topdown_dib(hdc_screen, width, height) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        SelectObject(hdc_bright, old_bright);
-                        DeleteObject(bmp_bright as HGDIOBJ);
-                        DeleteDC(hdc_bright);
-                        ReleaseDC(std::ptr::null_mut(), hdc_screen);
-                        return Err(e);
-                    }
-                };
-
-            // Pre-compute smoothly darkened 46% screen copy (zero stipple, ~2ms in release)
-            let total_bytes = (width as usize) * (height as usize) * 4;
-            let src = std::slice::from_raw_parts(bright_ptr as *const u8, total_bytes);
-            let dst = std::slice::from_raw_parts_mut(dim_ptr as *mut u8, total_bytes);
-            for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                *d = ((s as u32 * 118) >> 8) as u8;
-            }
-
-            let hdc_back = CreateCompatibleDC(hdc_screen);
-            let bmp_back = CreateCompatibleBitmap(hdc_screen, width, height);
-            let old_back = if !hdc_back.is_null() && !bmp_back.is_null() {
-                SelectObject(hdc_back, bmp_back as HGDIOBJ)
-            } else {
-                std::ptr::null_mut()
-            };
-
-            ReleaseDC(std::ptr::null_mut(), hdc_screen);
-
-            if hdc_back.is_null() || bmp_back.is_null() {
-                if !bmp_back.is_null() {
-                    DeleteObject(bmp_back as HGDIOBJ);
-                }
-                if !hdc_back.is_null() {
-                    DeleteDC(hdc_back);
-                }
-                SelectObject(hdc_dim, old_dim);
-                DeleteObject(bmp_dim as HGDIOBJ);
-                DeleteDC(hdc_dim);
-                SelectObject(hdc_bright, old_bright);
-                DeleteObject(bmp_bright as HGDIOBJ);
-                DeleteDC(hdc_bright);
-                return Err("Failed to create overlay backbuffer".to_string());
-            }
-
-            Ok(Self {
-                vx,
-                vy,
-                width,
-                height,
-                hdc_bright,
-                bmp_bright,
-                old_bright,
-                bright_bits: bright_ptr as *const u8,
-                hdc_dim,
-                bmp_dim,
-                old_dim,
-                hdc_back,
-                bmp_back,
-                old_back,
-            })
+            )
+        };
+        if blt_ok == 0 {
+            return Err("BitBlt screen capture failed".to_string());
         }
+
+        // R7: Synchronize GDI batch queue before direct CPU access to the DIB section memory.
+        unsafe {
+            GdiFlush();
+        }
+
+        let mut dim = DibSurface::create(screen_dc.0, width, height)?;
+        for (d, &s) in dim.as_mut_slice().iter_mut().zip(bright.as_slice().iter()) {
+            *d = ((s as u32 * 118) >> 8) as u8;
+        }
+
+        let back = BackBuffer::create(screen_dc.0, width, height)?;
+        drop(screen_dc);
+
+        Ok(Self {
+            vx,
+            vy,
+            width,
+            height,
+            bright,
+            dim,
+            back,
+        })
     }
 
-    fn crop_to_rgb(&self, rect: LocalRect) -> Option<ImageData> {
+    fn crop_to_rgb(&self, rect: LocalRect) -> Result<Option<ImageData>, String> {
         let x0 = rect.left.clamp(0, self.width);
         let y0 = rect.top.clamp(0, self.height);
         let x1 = rect.right.clamp(0, self.width);
@@ -202,78 +340,30 @@ impl CapturedScreen {
         let cw = x1 - x0;
         let ch = y1 - y0;
         if cw < MIN_CAPTURE_PX || ch < MIN_CAPTURE_PX {
-            return None;
+            return Ok(None);
         }
 
-        let stride_px = self.width as usize;
-        let total_bytes = stride_px * (self.height as usize) * 4;
-        let src = unsafe { std::slice::from_raw_parts(self.bright_bits, total_bytes) };
+        // R5: Validate output crop dimensions and decoded byte budget before allocating.
+        let rgb_bytes = validate_image_dimensions(cw as u32, ch as u32, 3)?;
 
-        let mut rgb = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
+        let stride_px = self.width as usize;
+        let src = self.bright.as_slice();
+        let mut rgb = Vec::with_capacity(rgb_bytes);
+
         for y in y0 as usize..y1 as usize {
             let row_start = (y * stride_px + x0 as usize) * 4;
             let row_end = (y * stride_px + x1 as usize) * 4;
-            for px in src[row_start..row_end].chunks_exact(4) {
-                rgb.push(px[2]); // R
-                rgb.push(px[1]); // G
-                rgb.push(px[0]); // B
+            let (pixels, _) = src[row_start..row_end].as_chunks::<4>();
+            for &[b, g, r, _] in pixels {
+                rgb.extend_from_slice(&[r, g, b]);
             }
         }
 
-        Some(ImageData {
+        Ok(Some(ImageData {
             width: cw as u32,
             height: ch as u32,
             pixels: Pixels::Rgb(rgb),
-        })
-    }
-}
-
-impl Drop for CapturedScreen {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.hdc_back, self.old_back);
-            DeleteObject(self.bmp_back as HGDIOBJ);
-            DeleteDC(self.hdc_back);
-
-            SelectObject(self.hdc_dim, self.old_dim);
-            DeleteObject(self.bmp_dim as HGDIOBJ);
-            DeleteDC(self.hdc_dim);
-
-            SelectObject(self.hdc_bright, self.old_bright);
-            DeleteObject(self.bmp_bright as HGDIOBJ);
-            DeleteDC(self.hdc_bright);
-        }
-    }
-}
-
-unsafe fn create_topdown_dib(
-    hdc_ref: HDC,
-    width: i32,
-    height: i32,
-) -> Result<(HDC, HBITMAP, HGDIOBJ, *mut c_void), String> {
-    unsafe {
-        let hdc = CreateCompatibleDC(hdc_ref);
-        if hdc.is_null() {
-            return Err("CreateCompatibleDC failed".to_string());
-        }
-        let mut bi: BITMAPINFO = std::mem::zeroed();
-        bi.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height, // top-down scanlines
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if bmp.is_null() || bits.is_null() {
-            DeleteDC(hdc);
-            return Err("CreateDIBSection failed".to_string());
-        }
-        let old = SelectObject(hdc, bmp as HGDIOBJ);
-        Ok((hdc, bmp, old, bits))
+        }))
     }
 }
 
@@ -295,22 +385,24 @@ fn enumerate_visible_windows(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<LocalRec
         self_pid: unsafe { GetCurrentProcessId() },
         targets: Vec::with_capacity(64),
     };
+    // SAFETY: `ctx` outlives the synchronous `EnumWindows` callback invocation.
     unsafe {
-        EnumWindows(Some(enum_windows_proc), (&mut ctx as *mut EnumCtx) as LPARAM);
+        EnumWindows(
+            Some(enum_windows_proc),
+            (&mut ctx as *mut EnumCtx) as LPARAM,
+        );
     }
     ctx.targets
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` points to the stack-owned `EnumCtx` in `enumerate_visible_windows`.
     unsafe {
         let ctx = &mut *(lparam as *mut EnumCtx);
 
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == ctx.self_pid {
-            return 1;
-        }
-        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        if pid == ctx.self_pid || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return 1;
         }
 
@@ -382,6 +474,115 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     }
 }
 
+/// Compute minimal dirty rectangles covering every pixel that changed between two drag rectangles
+/// (including old/new 2px borders and old/new badges). Guaranteed to cover the exact symmetric
+/// difference even when crossing the anchor in any direction.
+fn compute_drag_dirty_rects(
+    old_rect: LocalRect,
+    new_rect: LocalRect,
+    old_badge: Option<LocalRect>,
+    new_badge: Option<LocalRect>,
+    vw: i32,
+    vh: i32,
+) -> Vec<LocalRect> {
+    let mut rects = Vec::with_capacity(6);
+    let pad = 3; // covers 2px outer border + 1px safety margin
+
+    // Horizontal edge deltas (left and right edges moving)
+    let y_min = old_rect.top.min(new_rect.top);
+    let y_max = old_rect.bottom.max(new_rect.bottom);
+
+    if old_rect.left != new_rect.left {
+        let r =
+            LocalRect::from_points(old_rect.left, y_min, new_rect.left, y_max).expand(pad, vw, vh);
+        if !r.is_empty() {
+            rects.push(r);
+        }
+    }
+    if old_rect.right != new_rect.right {
+        let r = LocalRect::from_points(old_rect.right, y_min, new_rect.right, y_max)
+            .expand(pad, vw, vh);
+        if !r.is_empty() {
+            rects.push(r);
+        }
+    }
+
+    // Vertical edge deltas (top and bottom edges moving)
+    let x_min = old_rect.left.min(new_rect.left);
+    let x_max = old_rect.right.max(new_rect.right);
+
+    if old_rect.top != new_rect.top {
+        let r =
+            LocalRect::from_points(x_min, old_rect.top, x_max, new_rect.top).expand(pad, vw, vh);
+        if !r.is_empty() {
+            rects.push(r);
+        }
+    }
+    if old_rect.bottom != new_rect.bottom {
+        let r = LocalRect::from_points(x_min, old_rect.bottom, x_max, new_rect.bottom)
+            .expand(pad, vw, vh);
+        if !r.is_empty() {
+            rects.push(r);
+        }
+    }
+
+    if let Some(ob) = old_badge {
+        let r = ob.expand(2, vw, vh);
+        if !r.is_empty() {
+            rects.push(r);
+        }
+    }
+    if let Some(nb) = new_badge {
+        let r = nb.expand(2, vw, vh);
+        if !r.is_empty() {
+            rects.push(r);
+        }
+    }
+
+    rects
+}
+
+fn format_selection_label(r: LocalRect, is_window_hover: bool) -> String {
+    if is_window_hover {
+        format!(
+            "{} \u{00D7} {}  \u{00B7}  Click to snap, drag to crop, F for monitor",
+            r.width(),
+            r.height()
+        )
+    } else {
+        format!("{} \u{00D7} {}", r.width(), r.height())
+    }
+}
+
+fn compute_badge_rect(r: LocalRect, badge_w: i32, badge_h: i32, vw: i32, vh: i32) -> LocalRect {
+    let bx = r.left.clamp(8, (vw - badge_w - 8).max(8));
+    let by = if r.top >= badge_h + 10 {
+        r.top - badge_h - 6
+    } else if r.bottom + badge_h + 10 <= vh {
+        r.bottom + 6
+    } else {
+        // Maximized or full-height window: tuck neatly inside the top-left corner
+        (r.top + 12).clamp(8, (vh - badge_h - 8).max(8))
+    };
+    LocalRect {
+        left: bx,
+        top: by,
+        right: (bx + badge_w).min(vw),
+        bottom: (by + badge_h).min(vh),
+    }
+}
+
+fn compute_centered_hint_rect(mon: LocalRect, badge_w: i32, badge_h: i32) -> LocalRect {
+    let bx = mon.left + ((mon.width() - badge_w) / 2).max(8);
+    let by = mon.top + 18;
+    LocalRect {
+        left: bx,
+        top: by,
+        right: (bx + badge_w).min(mon.right),
+        bottom: (by + badge_h).min(mon.bottom),
+    }
+}
+
 struct OverlayState {
     screen: CapturedScreen,
     windows: Vec<LocalRect>,
@@ -390,8 +591,15 @@ struct OverlayState {
     dragging: bool,
     drag_rect: Option<LocalRect>,
     result_rect: Option<LocalRect>,
+    confirm_clip_seq: Option<u32>,
     done: bool,
     badge_font: HFONT,
+    // R8: Dirty-rect tracking so backbuffer composition updates only changed areas
+    last_visual_rect: Option<(LocalRect, bool)>,
+    last_badge_rect: Option<LocalRect>,
+    last_hint_mon: Option<LocalRect>,
+    pending_dirty: Vec<LocalRect>,
+    needs_full_repaint: bool,
 }
 
 impl OverlayState {
@@ -400,7 +608,10 @@ impl OverlayState {
     }
 
     fn clamp_pt(&self, x: i32, y: i32) -> (i32, i32) {
-        (x.clamp(0, self.screen.width), y.clamp(0, self.screen.height))
+        (
+            x.clamp(0, self.screen.width),
+            y.clamp(0, self.screen.height),
+        )
     }
 
     fn active_rect(&self) -> Option<(LocalRect, bool)> {
@@ -411,7 +622,80 @@ impl OverlayState {
         }
     }
 
-    fn paint(&self, hwnd: HWND) {
+    fn measure_badge(&self, text: &str, pad_x: i32, pad_y: i32) -> (i32, i32) {
+        unsafe {
+            let hdc = self.screen.back.hdc;
+            let old_font = if !self.badge_font.is_null() {
+                SelectObject(hdc, self.badge_font as HGDIOBJ)
+            } else {
+                std::ptr::null_mut()
+            };
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut sz = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+            if !old_font.is_null() {
+                SelectObject(hdc, old_font);
+            }
+            (sz.cx + pad_x * 2, sz.cy + pad_y * 2)
+        }
+    }
+
+    fn current_badge_rect(&self, cur_mon: LocalRect) -> Option<LocalRect> {
+        let (w, h) = (self.screen.width, self.screen.height);
+        if let Some((r, is_window_hover)) = self.active_rect() {
+            let label = format_selection_label(r, is_window_hover);
+            let (bw, bh) = self.measure_badge(&label, 10, 5);
+            Some(compute_badge_rect(r, bw, bh, w, h))
+        } else {
+            let (bw, bh) = self.measure_badge(HINT_TEXT, 12, 6);
+            Some(compute_centered_hint_rect(cur_mon, bw, bh))
+        }
+    }
+
+    /// Record dirty rectangles for a state change and return the Win32 RECTs to invalidate.
+    fn queue_transition_dirty(&mut self, cur_mon: LocalRect) -> Vec<LocalRect> {
+        let (w, h) = (self.screen.width, self.screen.height);
+        let new_visual = self.active_rect();
+        let new_badge = self.current_badge_rect(cur_mon);
+
+        let rects = match (self.last_visual_rect, new_visual) {
+            // Fast path: dragging selection resize/move -> only thin edge delta strips + badges
+            (Some((old_r, false)), Some((new_r, false))) => {
+                compute_drag_dirty_rects(old_r, new_r, self.last_badge_rect, new_badge, w, h)
+            }
+            // Mode transitions (hover->drag, window A->window B, empty<->window)
+            (old_v, new_v) => {
+                let mut out = Vec::with_capacity(4);
+                if let Some((r, _)) = old_v {
+                    out.push(r.expand(3, w, h));
+                }
+                if let Some((r, _)) = new_v {
+                    out.push(r.expand(3, w, h));
+                }
+                if let Some(ob) = self.last_badge_rect {
+                    out.push(ob.expand(2, w, h));
+                }
+                if let Some(nb) = new_badge {
+                    out.push(nb.expand(2, w, h));
+                }
+                out
+            }
+        };
+
+        self.last_visual_rect = new_visual;
+        self.last_badge_rect = new_badge;
+        self.last_hint_mon = if new_visual.is_none() {
+            Some(cur_mon)
+        } else {
+            None
+        };
+
+        self.pending_dirty.extend_from_slice(&rects);
+        rects
+    }
+
+    fn paint(&mut self, hwnd: HWND) {
+        // SAFETY: Runs on the overlay's owning UI thread during `WM_PAINT`.
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc_win = BeginPaint(hwnd, &mut ps);
@@ -421,67 +705,69 @@ impl OverlayState {
 
             let w = self.screen.width;
             let h = self.screen.height;
-            let back = self.screen.hdc_back;
+            let full = LocalRect {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let paint_clip = LocalRect {
+                left: ps.rcPaint.left,
+                top: ps.rcPaint.top,
+                right: ps.rcPaint.right,
+                bottom: ps.rcPaint.bottom,
+            }
+            .clamp_to_bounds(w, h);
 
-            if let Some((r, is_window_hover)) = self.active_rect() {
-                // Four dimmed bands surrounding the crisp bright selection (zero overdraw)
-                if r.top > 0 {
-                    BitBlt(back, 0, 0, w, r.top, self.screen.hdc_dim, 0, 0, SRCCOPY);
-                }
-                if r.bottom < h {
-                    BitBlt(
-                        back,
-                        0,
-                        r.bottom,
-                        w,
-                        h - r.bottom,
-                        self.screen.hdc_dim,
-                        0,
-                        r.bottom,
-                        SRCCOPY,
-                    );
-                }
-                if r.left > 0 && r.height() > 0 {
-                    BitBlt(
-                        back,
-                        0,
-                        r.top,
-                        r.left,
-                        r.height(),
-                        self.screen.hdc_dim,
-                        0,
-                        r.top,
-                        SRCCOPY,
-                    );
-                }
-                if r.right < w && r.height() > 0 {
-                    BitBlt(
-                        back,
-                        r.right,
-                        r.top,
-                        w - r.right,
-                        r.height(),
-                        self.screen.hdc_dim,
-                        r.right,
-                        r.top,
-                        SRCCOPY,
-                    );
-                }
-                if r.width() > 0 && r.height() > 0 {
-                    BitBlt(
-                        back,
-                        r.left,
-                        r.top,
-                        r.width(),
-                        r.height(),
-                        self.screen.hdc_bright,
-                        r.left,
-                        r.top,
-                        SRCCOPY,
-                    );
-                }
+            let back = self.screen.back.hdc;
+            let active = self.active_rect();
 
-                // Accent border: sky-cyan when snapping a window, Windows blue when dragging a region
+            let mut cur_pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut cur_pt);
+            let cur_mon = monitor_rect_at_screen_pt(cur_pt, self.screen.vx, self.screen.vy, w, h);
+
+            // Decide which regions to compose in the backbuffer
+            let regions: Vec<LocalRect> =
+                if self.needs_full_repaint || self.pending_dirty.is_empty() || paint_clip == full {
+                    self.needs_full_repaint = false;
+                    self.pending_dirty.clear();
+                    self.last_visual_rect = active;
+                    self.last_badge_rect = self.current_badge_rect(cur_mon);
+                    self.last_hint_mon = if active.is_none() {
+                        Some(cur_mon)
+                    } else {
+                        None
+                    };
+                    vec![paint_clip]
+                } else {
+                    let mut clipped = Vec::with_capacity(self.pending_dirty.len());
+                    for dr in self.pending_dirty.drain(..) {
+                        let inter = dr.intersect(paint_clip);
+                        if !inter.is_empty() {
+                            clipped.push(inter);
+                        }
+                    }
+                    if clipped.is_empty() {
+                        clipped.push(paint_clip);
+                    }
+                    clipped
+                };
+
+            // 1. Compose dimmed + bright background strictly inside each dirty region
+            for &clip in &regions {
+                compose_background_in_clip(
+                    back,
+                    self.screen.dim.hdc,
+                    self.screen.bright.hdc,
+                    active.map(|(r, _)| r),
+                    w,
+                    h,
+                    clip,
+                );
+            }
+
+            // 2. Draw border & badge/hint onto backbuffer
+            if let Some((r, is_window_hover)) = active {
                 let accent = if is_window_hover {
                     rgb(56, 189, 248)
                 } else {
@@ -489,41 +775,26 @@ impl OverlayState {
                 };
                 draw_selection_border(back, r, accent, w, h);
 
-                // Dimension + hint pill badge
-                let label = if is_window_hover {
-                    format!(
-                        "{} \u{00D7} {}  \u{00B7}  Click to snap, drag to crop, F for monitor",
-                        r.width(),
-                        r.height()
-                    )
-                } else {
-                    format!("{} \u{00D7} {}", r.width(), r.height())
-                };
+                let label = format_selection_label(r, is_window_hover);
                 draw_badge(back, self.badge_font, r, &label, w, h);
             } else {
-                BitBlt(back, 0, 0, w, h, self.screen.hdc_dim, 0, 0, SRCCOPY);
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                let mon = monitor_rect_at_screen_pt(
-                    pt,
-                    self.screen.vx,
-                    self.screen.vy,
-                    w,
-                    h,
-                );
-                draw_centered_hint(
-                    back,
-                    self.badge_font,
-                    mon,
-                    "Drag to crop  \u{00B7}  F for full monitor  \u{00B7}  Esc to cancel",
-                );
+                draw_centered_hint(back, self.badge_font, cur_mon, HINT_TEXT);
             }
 
-            let px = ps.rcPaint.left;
-            let py = ps.rcPaint.top;
-            let pw = ps.rcPaint.right - ps.rcPaint.left;
-            let ph = ps.rcPaint.bottom - ps.rcPaint.top;
-            BitBlt(hdc_win, px, py, pw, ph, back, px, py, SRCCOPY);
+            // 3. Copy only the composed dirty regions to the window DC
+            for &clip in &regions {
+                BitBlt(
+                    hdc_win,
+                    clip.left,
+                    clip.top,
+                    clip.width(),
+                    clip.height(),
+                    back,
+                    clip.left,
+                    clip.top,
+                    SRCCOPY,
+                );
+            }
 
             EndPaint(hwnd, &ps);
         }
@@ -532,6 +803,7 @@ impl OverlayState {
 
 impl Drop for OverlayState {
     fn drop(&mut self) {
+        // SAFETY: `badge_font` was created with `CreateFontW` and owned by `OverlayState`.
         unsafe {
             if !self.badge_font.is_null() {
                 DeleteObject(self.badge_font as HGDIOBJ);
@@ -540,14 +812,17 @@ impl Drop for OverlayState {
     }
 }
 
-/// Freeze all monitors, show smooth alpha-dimmed overlay with window-hover snapping and region drag,
-/// and return the cropped RGB `ImageData` (or `None` if cancelled).
-pub fn select_region(hinstance: HINSTANCE) -> Result<Option<ImageData>, String> {
-    // 1. Snapshot visible windows BEFORE creating the overlay
-    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+/// Freeze all monitors, show smooth dimmed overlay with window-hover snapping, region drag, and `F`
+/// full-monitor capture, returning the cropped RGB `ImageData` plus clipboard sequence at confirm.
+pub fn select_region(hinstance: HINSTANCE) -> Result<Option<CaptureSelection>, String> {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
 
     let windows = enumerate_visible_windows(vx, vy, vw, vh);
     let screen = CapturedScreen::grab_all_monitors()?;
@@ -572,14 +847,21 @@ pub fn select_region(hinstance: HINSTANCE) -> Result<Option<ImageData>, String> 
         dragging: false,
         drag_rect: None,
         result_rect: None,
+        confirm_clip_seq: None,
         done: false,
         badge_font: std::ptr::null_mut(),
+        last_visual_rect: None,
+        last_badge_rect: None,
+        last_hint_mon: None,
+        pending_dirty: Vec::new(),
+        needs_full_repaint: true,
     }));
 
     let class_name = to_wide(OVERLAY_CLASS);
     let title = to_wide("WebPShot Capture");
 
     let state_ptr = &*state as *const RefCell<OverlayState>;
+    // SAFETY: `state` outlives the overlay window (destroyed before this function returns).
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -623,18 +905,28 @@ pub fn select_region(hinstance: HINSTANCE) -> Result<Option<ImageData>, String> 
         }
     }
 
-    // Ensure overlay is already destroyed before cropping so the screen unfreezes immediately
+    // Overlay is already destroyed before cropping so the screen unfreezes immediately
     let final_state = state.borrow();
-    let cropped = final_state
-        .result_rect
-        .and_then(|r| final_state.screen.crop_to_rgb(r));
-    Ok(cropped)
+    let Some(rect) = final_state.result_rect else {
+        return Ok(None);
+    };
+    let clipboard_seq = final_state
+        .confirm_clip_seq
+        .unwrap_or_else(clipboard::sequence_number);
+    match final_state.screen.crop_to_rgb(rect)? {
+        Some(image) => Ok(Some(CaptureSelection {
+            image,
+            clipboard_seq,
+        })),
+        None => Ok(None),
+    }
 }
 
 fn register_overlay_class(hinstance: HINSTANCE) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let class_name = to_wide(OVERLAY_CLASS);
+        // SAFETY: Registers a static process-wide window class once.
         unsafe {
             let wc = WNDCLASSW {
                 style: CS_DBLCLKS,
@@ -659,11 +951,10 @@ unsafe extern "system" fn overlay_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: `GWLP_USERDATA` points to `RefCell<OverlayState>` on `select_region`'s stack for
+    // the full lifetime of `hwnd`. Borrows are always released before synchronous Win32 calls.
     unsafe {
-        let ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-            hwnd,
-            GWLP_USERDATA,
-        ) as *const RefCell<OverlayState>;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<OverlayState>;
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -676,14 +967,25 @@ unsafe extern "system" fn overlay_wnd_proc(
                 1
             }
             WM_PAINT => {
-                cell.borrow().paint(hwnd);
+                cell.borrow_mut().paint(hwnd);
                 0
             }
             WM_MOUSEMOVE => {
-                let needs_repaint = {
+                let mut cur_pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut cur_pt);
+
+                let dirty_rects = {
                     let mut state = cell.borrow_mut();
                     let (x, y) = state.clamp_pt(get_x_lparam(lparam), get_y_lparam(lparam));
-                    if let Some((ax, ay)) = state.anchor {
+                    let cur_mon = monitor_rect_at_screen_pt(
+                        cur_pt,
+                        state.screen.vx,
+                        state.screen.vy,
+                        state.screen.width,
+                        state.screen.height,
+                    );
+
+                    let changed = if let Some((ax, ay)) = state.anchor {
                         if !state.dragging
                             && ((x - ax).abs() >= DRAG_THRESHOLD
                                 || (y - ay).abs() >= DRAG_THRESHOLD)
@@ -707,12 +1009,20 @@ unsafe extern "system" fn overlay_wnd_proc(
                             state.hovered = hit;
                             true
                         } else {
-                            false
+                            hit.is_none() && state.last_hint_mon != Some(cur_mon)
                         }
+                    };
+
+                    if changed {
+                        state.queue_transition_dirty(cur_mon)
+                    } else {
+                        Vec::new()
                     }
                 };
-                if needs_repaint {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+
+                for dr in dirty_rects {
+                    let r = dr.to_win_rect();
+                    InvalidateRect(hwnd, &r, 0);
                 }
                 0
             }
@@ -729,6 +1039,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 0
             }
             WM_LBUTTONUP => {
+                let seq = clipboard::sequence_number();
                 {
                     let mut state = cell.borrow_mut();
                     let (x, y) = state.clamp_pt(get_x_lparam(lparam), get_y_lparam(lparam));
@@ -737,22 +1048,27 @@ unsafe extern "system" fn overlay_wnd_proc(
                             let r = LocalRect::from_points(ax, ay, x, y);
                             if r.width() >= MIN_CAPTURE_PX && r.height() >= MIN_CAPTURE_PX {
                                 state.result_rect = Some(r);
+                                state.confirm_clip_seq = Some(seq);
                             }
                         }
                     } else if let Some(win_rect) = state.hovered {
                         state.result_rect = Some(win_rect);
+                        state.confirm_clip_seq = Some(seq);
                     }
                     state.anchor = None;
                     state.dragging = false;
                 }
-                // Borrow dropped before ReleaseCapture (sends WM_CAPTURECHANGED) and DestroyWindow (sends WM_DESTROY)
                 ReleaseCapture();
                 DestroyWindow(hwnd);
                 0
             }
             WM_RBUTTONDOWN | WM_RBUTTONUP => {
                 ReleaseCapture();
-                cell.borrow_mut().result_rect = None;
+                {
+                    let mut state = cell.borrow_mut();
+                    state.result_rect = None;
+                    state.confirm_clip_seq = None;
+                }
                 DestroyWindow(hwnd);
                 0
             }
@@ -760,11 +1076,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let vk = wparam as u16;
                 if vk == VK_ESCAPE {
                     ReleaseCapture();
-                    cell.borrow_mut().result_rect = None;
+                    {
+                        let mut state = cell.borrow_mut();
+                        state.result_rect = None;
+                        state.confirm_clip_seq = None;
+                    }
                     DestroyWindow(hwnd);
                 } else if vk == b'F' as u16 {
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
+                    let seq = clipboard::sequence_number();
                     {
                         let mut state = cell.borrow_mut();
                         let mon = monitor_rect_at_screen_pt(
@@ -775,21 +1096,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                             state.screen.height,
                         );
                         state.result_rect = Some(mon);
+                        state.confirm_clip_seq = Some(seq);
                         state.anchor = None;
                         state.dragging = false;
                     }
                     ReleaseCapture();
                     DestroyWindow(hwnd);
                 } else if vk == VK_RETURN || vk == VK_SPACE {
+                    let seq = clipboard::sequence_number();
                     let should_close = {
                         let mut state = cell.borrow_mut();
-                        if !state.dragging {
-                            if let Some(win_rect) = state.hovered {
-                                state.result_rect = Some(win_rect);
-                                true
-                            } else {
-                                false
-                            }
+                        if !state.dragging
+                            && let Some(win_rect) = state.hovered
+                        {
+                            state.result_rect = Some(win_rect);
+                            state.confirm_clip_seq = Some(seq);
+                            true
                         } else {
                             false
                         }
@@ -817,6 +1139,101 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
+unsafe fn blit_clipped(dst: HDC, src: HDC, band: LocalRect, clip: LocalRect) {
+    let r = band.intersect(clip);
+    if !r.is_empty() {
+        // SAFETY: `r` is clamped inside both `dst` and `src` bounds.
+        unsafe {
+            BitBlt(
+                dst,
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+                src,
+                r.left,
+                r.top,
+                SRCCOPY,
+            );
+        }
+    }
+}
+
+unsafe fn compose_background_in_clip(
+    back: HDC,
+    dim: HDC,
+    bright: HDC,
+    selection: Option<LocalRect>,
+    w: i32,
+    h: i32,
+    clip: LocalRect,
+) {
+    if clip.is_empty() {
+        return;
+    }
+    unsafe {
+        if let Some(r) = selection {
+            blit_clipped(
+                back,
+                dim,
+                LocalRect {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: r.top,
+                },
+                clip,
+            );
+            blit_clipped(
+                back,
+                dim,
+                LocalRect {
+                    left: 0,
+                    top: r.bottom,
+                    right: w,
+                    bottom: h,
+                },
+                clip,
+            );
+            blit_clipped(
+                back,
+                dim,
+                LocalRect {
+                    left: 0,
+                    top: r.top,
+                    right: r.left,
+                    bottom: r.bottom,
+                },
+                clip,
+            );
+            blit_clipped(
+                back,
+                dim,
+                LocalRect {
+                    left: r.right,
+                    top: r.top,
+                    right: w,
+                    bottom: r.bottom,
+                },
+                clip,
+            );
+            blit_clipped(back, bright, r, clip);
+        } else {
+            blit_clipped(
+                back,
+                dim,
+                LocalRect {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                },
+                clip,
+            );
+        }
+    }
+}
+
 fn get_x_lparam(lp: LPARAM) -> i32 {
     (lp as i16) as i32
 }
@@ -832,6 +1249,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 unsafe fn create_badge_font(dpi: i32) -> HFONT {
     let face = to_wide("Segoe UI");
     let height = -((13 * dpi + 48) / 96);
+    // SAFETY: Null-terminated font face string; returned HFONT is destroyed on OverlayState drop.
     unsafe {
         CreateFontW(
             height,
@@ -854,7 +1272,6 @@ unsafe fn create_badge_font(dpi: i32) -> HFONT {
 
 unsafe fn draw_selection_border(hdc: HDC, r: LocalRect, accent: u32, vw: i32, vh: i32) {
     unsafe {
-        // Draw 2px crisp border just outside (clamped inside virtual screen so maximized edges stay visible)
         let bx0 = (r.left - 2).max(0);
         let by0 = (r.top - 2).max(0);
         let bx1 = (r.right + 2).min(vw);
@@ -909,27 +1326,32 @@ unsafe fn draw_badge(hdc: HDC, font: HFONT, r: LocalRect, text: &str, vw: i32, v
         let pad_y = 5;
         let badge_w = sz.cx + pad_x * 2;
         let badge_h = sz.cy + pad_y * 2;
-
-        let bx = r.left.clamp(8, (vw - badge_w - 8).max(8));
-        let by = if r.top >= badge_h + 10 {
-            r.top - badge_h - 6
-        } else if r.bottom + badge_h + 10 <= vh {
-            r.bottom + 6
-        } else {
-            // Maximized or full-height window: tuck neatly inside the top-left corner
-            (r.top + 12).clamp(8, (vh - badge_h - 8).max(8))
-        };
+        let br = compute_badge_rect(r, badge_w, badge_h, vw, vh);
 
         let bg_brush = CreateSolidBrush(rgb(20, 24, 31));
         let border_pen = CreatePen(PS_SOLID, 1, rgb(70, 82, 98));
         let old_brush = SelectObject(hdc, bg_brush as HGDIOBJ);
         let old_pen = SelectObject(hdc, border_pen as HGDIOBJ);
 
-        RoundRect(hdc, bx, by, bx + badge_w, by + badge_h, 10, 10);
+        RoundRect(
+            hdc,
+            br.left,
+            br.top,
+            br.left + badge_w,
+            br.top + badge_h,
+            10,
+            10,
+        );
 
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, rgb(244, 247, 252));
-        TextOutW(hdc, bx + pad_x, by + pad_y, wide.as_ptr(), wide.len() as i32);
+        TextOutW(
+            hdc,
+            br.left + pad_x,
+            br.top + pad_y,
+            wide.as_ptr(),
+            wide.len() as i32,
+        );
 
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
@@ -943,6 +1365,7 @@ unsafe fn draw_badge(hdc: HDC, font: HFONT, r: LocalRect, text: &str, vw: i32, v
 
 /// Resolve the physical-pixel `LocalRect` of the monitor containing screen-space `pt`.
 fn monitor_rect_at_screen_pt(pt: POINT, vx: i32, vy: i32, vw: i32, vh: i32) -> LocalRect {
+    // SAFETY: Standard Win32 monitor geometry query with properly sized MONITORINFO.
     unsafe {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if !hmon.is_null() {
@@ -988,20 +1411,32 @@ unsafe fn draw_centered_hint(hdc: HDC, font: HFONT, mon: LocalRect, text: &str) 
         let pad_y = 6;
         let badge_w = sz.cx + pad_x * 2;
         let badge_h = sz.cy + pad_y * 2;
-
-        let bx = mon.left + ((mon.width() - badge_w) / 2).max(8);
-        let by = mon.top + 18;
+        let hr = compute_centered_hint_rect(mon, badge_w, badge_h);
 
         let bg_brush = CreateSolidBrush(rgb(20, 24, 31));
         let border_pen = CreatePen(PS_SOLID, 1, rgb(70, 82, 98));
         let old_brush = SelectObject(hdc, bg_brush as HGDIOBJ);
         let old_pen = SelectObject(hdc, border_pen as HGDIOBJ);
 
-        RoundRect(hdc, bx, by, bx + badge_w, by + badge_h, 10, 10);
+        RoundRect(
+            hdc,
+            hr.left,
+            hr.top,
+            hr.left + badge_w,
+            hr.top + badge_h,
+            10,
+            10,
+        );
 
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, rgb(244, 247, 252));
-        TextOutW(hdc, bx + pad_x, by + pad_y, wide.as_ptr(), wide.len() as i32);
+        TextOutW(
+            hdc,
+            hr.left + pad_x,
+            hr.top + pad_y,
+            wide.as_ptr(),
+            wide.len() as i32,
+        );
 
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
@@ -1010,5 +1445,124 @@ unsafe fn draw_centered_hint(hdc: HDC, font: HFONT, mon: LocalRect, text: &str) 
         if !old_font.is_null() {
             SelectObject(hdc, old_font);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Render a simplified 2D grid (0 = dim, 1 = bright, 2 = border, 3 = badge) inside `clip`.
+    fn render_grid_in_clip(
+        grid: &mut [u8],
+        w: i32,
+        h: i32,
+        sel: LocalRect,
+        badge: LocalRect,
+        clip: LocalRect,
+    ) {
+        let clip = clip.clamp_to_bounds(w, h);
+        let border = sel.expand(2, w, h);
+        for y in clip.top..clip.bottom {
+            for x in clip.left..clip.right {
+                let v = if badge.contains(x, y) {
+                    3
+                } else if sel.contains(x, y) {
+                    1
+                } else if border.contains(x, y) {
+                    2
+                } else {
+                    0
+                };
+                grid[(y * w + x) as usize] = v;
+            }
+        }
+    }
+
+    #[test]
+    fn r8_dirty_rect_composition_matches_full_redraw_across_all_drag_directions() {
+        let (w, h) = (320, 200);
+        let full = LocalRect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let anchor = (160, 100);
+
+        // Drag through all 4 quadrants crossing the anchor in both axes, including screen edges
+        let path = [
+            (200, 130),
+            (215, 135),
+            (240, 150),
+            (180, 110),
+            (120, 70),  // crossed anchor to top-left
+            (10, 5),    // near top-left edge (badge flips below)
+            (315, 195), // crossed to bottom-right edge
+            (5, 195),   // bottom-left
+        ];
+
+        let mut incremental = vec![0u8; (w * h) as usize];
+        let mut prev_rect = LocalRect::from_points(anchor.0, anchor.1, path[0].0, path[0].1);
+        let mut prev_badge = compute_badge_rect(prev_rect, 60, 20, w, h);
+        render_grid_in_clip(&mut incremental, w, h, prev_rect, prev_badge, full);
+
+        for &(x, y) in &path[1..] {
+            let new_rect = LocalRect::from_points(anchor.0, anchor.1, x, y);
+            let new_badge = compute_badge_rect(new_rect, 60, 20, w, h);
+            let dirty = compute_drag_dirty_rects(
+                prev_rect,
+                new_rect,
+                Some(prev_badge),
+                Some(new_badge),
+                w,
+                h,
+            );
+
+            for dr in dirty {
+                render_grid_in_clip(&mut incremental, w, h, new_rect, new_badge, dr);
+            }
+
+            let mut reference = vec![0u8; (w * h) as usize];
+            render_grid_in_clip(&mut reference, w, h, new_rect, new_badge, full);
+            assert_eq!(
+                incremental, reference,
+                "dirty-rect frame diverged from full redraw at drag point ({x}, {y})"
+            );
+
+            prev_rect = new_rect;
+            prev_badge = new_badge;
+        }
+    }
+
+    #[test]
+    fn r8_small_4k_drag_touches_tiny_fraction_of_screen() {
+        let (w, h) = (3840, 2160);
+        let old_r = LocalRect {
+            left: 600,
+            top: 400,
+            right: 1600,
+            bottom: 1100,
+        };
+        let new_r = LocalRect {
+            left: 600,
+            top: 400,
+            right: 1612,
+            bottom: 1108,
+        };
+        let old_b = compute_badge_rect(old_r, 90, 26, w, h);
+        let new_b = compute_badge_rect(new_r, 90, 26, w, h);
+        let dirty = compute_drag_dirty_rects(old_r, new_r, Some(old_b), Some(new_b), w, h);
+
+        let painted_pixels: i64 = dirty
+            .iter()
+            .map(|r| i64::from(r.width()) * i64::from(r.height()))
+            .sum();
+        let full_pixels = i64::from(w) * i64::from(h);
+        // Should paint less than 1% of the 4K screen on a small drag
+        assert!(
+            painted_pixels * 100 < full_pixels,
+            "expected <1% painted area, got {painted_pixels} / {full_pixels}"
+        );
     }
 }

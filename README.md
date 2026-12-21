@@ -23,7 +23,7 @@ Grab the latest standalone `webpshot.exe` from the [Releases](https://github.com
   - Optional **"Auto-convert clipboard images"** toggle in the tray menu (adds a green dot to the tray icon while active) to convert copied image bitmaps automatically (leaves File Explorer file copies untouched).
 - **Smallest-size WebP encoding:** Encodes lossless and lossy (`q90`) **in parallel** on two threads and keeps whichever is smaller.
 - **Paste-first workflow:** Stages files in `%TEMP%\WebPShot\` (automatically pruning older files beyond the newest 20) and places the `.webp` file on the clipboard (`CF_HDROP`) so pasting into note apps, Discord, Slack, Explorer, or email imports the WebP directly.
-- **Ultra-lean native Win11 integration:** `PerMonitorV2` DPI awareness, dark-mode context menu, boot-time tray recovery, single-instance lock, optional **Start with Windows**, < 2 MB idle RAM, and zero idle CPU wakeups.
+- **Ultra-lean native Win11 integration:** `PerMonitorV2` DPI awareness, dark-mode context menu, boot-time tray recovery, single-instance lock, optional **Start with Windows**, ~1.5 MB private idle memory (~5 MB startup working set), and zero idle CPU wakeups.
 
 ## Configuration
 
@@ -33,13 +33,14 @@ Right-click the tray icon and choose **Edit settings...** to open `%APPDATA%\Web
 hotkey = "ctrl+alt+w"
 clipboard_hotkey = "ctrl+alt+v"
 lossy_quality = 90
-webp_effort = 4
+webp_effort = 1
 auto_convert_clipboard = false
 notifications = true
 notification_sound = false
 ```
 
-Set a hotkey to `""` to disable it.
+- Set a hotkey to `""` to disable it.
+- `webp_effort` defaults to `1` for fast UI/text encoding (~2.2× faster than `4` with nearly identical output size). Existing installations that already have `webp_effort = 4` in `%APPDATA%\WebPShot\config.toml` keep their explicit value; to switch, edit `webp_effort = 1` and click **Reload settings** in the tray menu.
 
 ## Building from source
 

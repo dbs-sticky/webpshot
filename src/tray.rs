@@ -10,9 +10,10 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PostMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SetForegroundWindow,
-    SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_NULL,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, PostMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_APP, WM_NULL,
 };
 
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -36,6 +37,7 @@ const TRAY_UID: u32 = 1;
 /// Opt into Windows 10/11 dark-mode context menus when the system uses dark theme.
 pub fn enable_dark_mode_menus() {
     let dll = to_wide("uxtheme.dll");
+    // SAFETY: Best-effort dynamic lookup of documented Windows 10/11 uxtheme ordinals 135/136.
     unsafe {
         let hmod = LoadLibraryW(dll.as_ptr());
         if hmod.is_null() {
@@ -73,12 +75,9 @@ impl TrayHandle {
         nid.hIcon = self.current_small_icon(cfg);
         copy_to_wide_buf(&tooltip_text(cfg), &mut nid.szTip);
 
+        // SAFETY: `nid` is fully initialized with valid `cbSize`, `hWnd`, and icon handle.
         unsafe {
-            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
-                true
-            } else if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 || Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
                 nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
                 true
@@ -94,6 +93,7 @@ impl TrayHandle {
         nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.hIcon = self.current_small_icon(cfg);
         copy_to_wide_buf(&tooltip_text(cfg), &mut nid.szTip);
+        // SAFETY: `nid` is properly initialized for NIM_MODIFY.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -107,6 +107,7 @@ impl TrayHandle {
         nid.hBalloonIcon = self.icon_normal_lg;
         copy_to_wide_buf(title, &mut nid.szInfoTitle);
         copy_to_wide_buf(body, &mut nid.szInfo);
+        // SAFETY: `nid` is properly initialized for NIF_INFO.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -114,6 +115,7 @@ impl TrayHandle {
 
     pub fn remove(self) {
         let nid = self.base_nid();
+        // SAFETY: `nid` identifies the registered icon on `self.hwnd`.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         }
@@ -128,11 +130,12 @@ impl TrayHandle {
     }
 
     fn base_nid(self) -> NOTIFYICONDATAW {
-        let mut nid: NOTIFYICONDATAW = Default::default();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = TRAY_UID;
-        nid
+        NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_UID,
+            ..Default::default()
+        }
     }
 }
 
@@ -143,6 +146,7 @@ pub struct TrayOwner {
 
 impl TrayOwner {
     pub fn new(hinstance: HINSTANCE, hwnd: HWND) -> Self {
+        // SAFETY: Querying standard system icon dimensions has no preconditions.
         let (sm_w, sm_h, lg_w, lg_h) = unsafe {
             (
                 GetSystemMetrics(SM_CXSMICON).max(16),
@@ -169,6 +173,7 @@ impl TrayOwner {
 impl Drop for TrayOwner {
     fn drop(&mut self) {
         self.handle.remove();
+        // SAFETY: Each non-null HICON was created by LoadImageW without LR_SHARED and owned here.
         unsafe {
             if !self.handle.icon_normal_sm.is_null() {
                 DestroyIcon(self.handle.icon_normal_sm);
@@ -185,6 +190,7 @@ impl Drop for TrayOwner {
 
 /// Standalone modal context menu helper so callers never hold an `AppState` borrow across `TrackPopupMenuEx`.
 pub fn show_context_menu(hwnd: HWND, cfg: &Config, startup_on: bool) -> u32 {
+    // SAFETY: Runs on the window's owning UI thread; menu handle is destroyed before returning.
     unsafe {
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
@@ -229,6 +235,8 @@ pub fn show_context_menu(hwnd: HWND, cfg: &Config, startup_on: bool) -> u32 {
 
         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
+        let version_label = format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION"));
+        append_str(hmenu, MF_STRING | MF_GRAYED, 0, &version_label);
         append_str(hmenu, MF_STRING, IDM_QUIT, "Quit");
 
         let mut pt = POINT { x: 0, y: 0 };
@@ -250,6 +258,7 @@ pub fn show_context_menu(hwnd: HWND, cfg: &Config, startup_on: bool) -> u32 {
 }
 
 fn load_icon_res(hinstance: HINSTANCE, id: usize, w: i32, h: i32) -> HICON {
+    // SAFETY: Integer resource IDs are passed via MAKEINTRESOURCE convention.
     unsafe {
         LoadImageW(
             hinstance,
@@ -269,6 +278,7 @@ unsafe fn append_str(
     text: &str,
 ) {
     let wide = to_wide(text);
+    // SAFETY: Caller passes a valid HMENU; `wide` is null-terminated UTF-16.
     unsafe {
         AppendMenuW(hmenu, flags, id as usize, wide.as_ptr());
     }
@@ -290,5 +300,89 @@ fn tooltip_text(cfg: &Config) -> String {
         (true, true) => format!("{APP_NAME} (auto-convert ON)"),
         (false, false) => format!("{APP_NAME} — {hk} to capture"),
         (false, true) => APP_NAME.to_string(),
+    }
+}
+
+/// Pure retry-state tracker for tray icon registration at boot and on `TaskbarCreated` (R12).
+#[derive(Debug, Default)]
+pub struct TrayRetryState {
+    attempts: u32,
+    timer_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayTimerDirective {
+    Start,
+    Stop,
+    KeepRunning,
+}
+
+impl TrayRetryState {
+    pub fn on_initial_or_taskbar_created(&mut self, add_succeeded: bool) -> TrayTimerDirective {
+        self.attempts = 0;
+        if add_succeeded {
+            self.timer_running = false;
+            TrayTimerDirective::Stop
+        } else {
+            self.timer_running = true;
+            TrayTimerDirective::Start
+        }
+    }
+
+    pub fn on_retry_tick(&mut self, add_succeeded: bool, max_retries: u32) -> TrayTimerDirective {
+        self.attempts += 1;
+        if add_succeeded || self.attempts >= max_retries {
+            self.timer_running = false;
+            TrayTimerDirective::Stop
+        } else {
+            TrayTimerDirective::KeepRunning
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r12_taskbar_created_resets_retries_across_multiple_explorer_restarts() {
+        let mut retry = TrayRetryState::default();
+
+        // Boot #1: Explorer delayed for 2 ticks, then succeeds on tick 3
+        assert_eq!(
+            retry.on_initial_or_taskbar_created(false),
+            TrayTimerDirective::Start
+        );
+        assert_eq!(
+            retry.on_retry_tick(false, 3),
+            TrayTimerDirective::KeepRunning
+        );
+        assert_eq!(
+            retry.on_retry_tick(false, 3),
+            TrayTimerDirective::KeepRunning
+        );
+        assert_eq!(retry.on_retry_tick(true, 3), TrayTimerDirective::Stop);
+
+        // Explorer restart #2 (TaskbarCreated): counter must reset so bounded retries work again
+        assert_eq!(
+            retry.on_initial_or_taskbar_created(false),
+            TrayTimerDirective::Start
+        );
+        assert_eq!(
+            retry.on_retry_tick(false, 3),
+            TrayTimerDirective::KeepRunning
+        );
+        assert_eq!(retry.on_retry_tick(true, 3), TrayTimerDirective::Stop);
+
+        // Exhaustion stops timer cleanly
+        assert_eq!(
+            retry.on_initial_or_taskbar_created(false),
+            TrayTimerDirective::Start
+        );
+        assert_eq!(
+            retry.on_retry_tick(false, 2),
+            TrayTimerDirective::KeepRunning
+        );
+        assert_eq!(retry.on_retry_tick(false, 2), TrayTimerDirective::Stop);
     }
 }

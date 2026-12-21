@@ -14,6 +14,64 @@ pub struct ParsedHotkey {
     pub vk: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeySpecs {
+    pub capture: String,
+    pub clipboard: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveHotkeys {
+    pub capture: Option<(ParsedHotkey, String)>,
+    pub clipboard: Option<(ParsedHotkey, String)>,
+}
+
+impl ActiveHotkeys {
+    pub fn effective_specs(&self) -> HotkeySpecs {
+        HotkeySpecs {
+            capture: self
+                .capture
+                .as_ref()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default(),
+            clipboard: self
+                .clipboard
+                .as_ref()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+pub trait HotkeyBackend {
+    fn register_key(&mut self, id: i32, hk: ParsedHotkey) -> bool;
+    fn unregister_key(&mut self, id: i32);
+}
+
+pub struct Win32Hotkeys {
+    hwnd: HWND,
+}
+
+impl Win32Hotkeys {
+    pub fn new(hwnd: HWND) -> Self {
+        Self { hwnd }
+    }
+}
+
+impl HotkeyBackend for Win32Hotkeys {
+    fn register_key(&mut self, id: i32, hk: ParsedHotkey) -> bool {
+        // SAFETY: `self.hwnd` is a live window created on the calling message thread.
+        unsafe { RegisterHotKey(self.hwnd, id, hk.modifiers, hk.vk) != 0 }
+    }
+
+    fn unregister_key(&mut self, id: i32) {
+        // SAFETY: UnregisterHotKey on an unregistered ID is a safe no-op in Win32.
+        unsafe {
+            let _ = UnregisterHotKey(self.hwnd, id);
+        }
+    }
+}
+
 /// Parse a human-readable hotkey spec like `"ctrl+alt+w"`, `"win+shift+s"`, `"f9"`, `"printscreen"`.
 /// Returns `Ok(None)` if the spec is empty (disabled).
 pub fn parse_hotkey(spec: &str) -> Result<Option<ParsedHotkey>, String> {
@@ -45,20 +103,16 @@ pub fn parse_hotkey(spec: &str) -> Result<Option<ParsedHotkey>, String> {
             "pagedown" | "pgdn" => vk = Some(VK_NEXT as u32),
             "pause" => vk = Some(VK_PAUSE as u32),
             other => {
-                if other.len() == 1 {
-                    let b = other.as_bytes()[0];
-                    if b.is_ascii_alphanumeric() {
-                        vk = Some(b.to_ascii_uppercase() as u32);
-                        continue;
-                    }
+                if other.len() == 1 && other.as_bytes()[0].is_ascii_alphanumeric() {
+                    vk = Some(other.as_bytes()[0].to_ascii_uppercase() as u32);
+                    continue;
                 }
-                if let Some(num) = other.strip_prefix('f') {
-                    if let Ok(n) = num.parse::<u32>() {
-                        if (1..=24).contains(&n) {
-                            vk = Some(VK_F1 as u32 + (n - 1));
-                            continue;
-                        }
-                    }
+                if let Some(num) = other.strip_prefix('f')
+                    && let Ok(n) = num.parse::<u32>()
+                    && (1..=24).contains(&n)
+                {
+                    vk = Some(VK_F1 as u32 + (n - 1));
+                    continue;
                 }
                 return Err(format!("Unknown key '{other}' in hotkey '{spec}'"));
             }
@@ -70,7 +124,9 @@ pub fn parse_hotkey(spec: &str) -> Result<Option<ParsedHotkey>, String> {
             modifiers: mods,
             vk: code,
         })),
-        None => Err(format!("Hotkey '{spec}' needs a main key, e.g. 'ctrl+alt+w'")),
+        None => Err(format!(
+            "Hotkey '{spec}' needs a main key, e.g. 'ctrl+alt+w'"
+        )),
     }
 }
 
@@ -91,7 +147,9 @@ pub fn format_hotkey_display(spec: &str) -> String {
                 "win" | "super" | "meta" => "Win".to_string(),
                 "printscreen" | "prtsc" | "prtscn" | "snapshot" => "PrtSc".to_string(),
                 other if other.len() == 1 => other.to_ascii_uppercase(),
-                other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => {
+                other
+                    if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) =>
+                {
                     other.to_ascii_uppercase()
                 }
                 other => {
@@ -108,37 +166,179 @@ pub fn format_hotkey_display(spec: &str) -> String {
         .join("+")
 }
 
-/// Register a hotkey on `hwnd`, unregistering any previous binding for `id` first.
-pub fn register(hwnd: HWND, id: i32, spec: &str) -> Result<bool, String> {
-    unsafe {
-        let _ = UnregisterHotKey(hwnd, id);
+/// Validate and apply both hotkeys atomically:
+/// - Parses and checks conflicts before unregistering anything.
+/// - Skips unchanged bindings.
+/// - Handles swapping the two shortcuts cleanly.
+/// - Rolls back to prior bindings if registration fails, reporting any rollback failure accurately.
+pub fn apply_hotkeys(
+    backend: &mut impl HotkeyBackend,
+    active: &mut ActiveHotkeys,
+    capture_spec: &str,
+    clipboard_spec: &str,
+) -> Result<(), String> {
+    let new_cap = parse_hotkey(capture_spec)?;
+    let new_clip = parse_hotkey(clipboard_spec)?;
+
+    if let (Some(c1), Some(c2)) = (new_cap, new_clip)
+        && c1 == c2
+    {
+        return Err(format!(
+            "Capture and clipboard hotkeys cannot both be {}",
+            format_hotkey_display(capture_spec)
+        ));
     }
-    match parse_hotkey(spec)? {
-        None => Ok(true),
-        Some(hk) => {
-            let ok = unsafe { RegisterHotKey(hwnd, id, hk.modifiers, hk.vk) != 0 };
-            if ok {
-                Ok(true)
-            } else {
-                Err(format!(
-                    "Could not register hotkey {} (already in use by another app)",
-                    format_hotkey_display(spec)
-                ))
-            }
+
+    let old_cap = active.capture.clone();
+    let old_clip = active.clipboard.clone();
+
+    let cap_changed = old_cap.as_ref().map(|(k, _)| *k) != new_cap;
+    let clip_changed = old_clip.as_ref().map(|(k, _)| *k) != new_clip;
+
+    if !cap_changed && !clip_changed {
+        // Keep formatting/spec strings in sync without touching OS registrations
+        if let Some((_, spec)) = active.capture.as_mut() {
+            *spec = capture_spec.trim().to_string();
         }
+        if let Some((_, spec)) = active.clipboard.as_mut() {
+            *spec = clipboard_spec.trim().to_string();
+        }
+        return Ok(());
+    }
+
+    // Unregister changed slots first (handles swaps cleanly)
+    if cap_changed && old_cap.is_some() {
+        backend.unregister_key(HOTKEY_ID_CAPTURE);
+        active.capture = None;
+    }
+    if clip_changed && old_clip.is_some() {
+        backend.unregister_key(HOTKEY_ID_CLIPBOARD);
+        active.clipboard = None;
+    }
+
+    let mut reg_error: Option<String> = None;
+
+    if cap_changed && let Some(hk) = new_cap {
+        if backend.register_key(HOTKEY_ID_CAPTURE, hk) {
+            active.capture = Some((hk, capture_spec.trim().to_string()));
+        } else {
+            reg_error = Some(format!(
+                "Could not register capture hotkey {} (already in use)",
+                format_hotkey_display(capture_spec)
+            ));
+        }
+    }
+
+    if reg_error.is_none()
+        && clip_changed
+        && let Some(hk) = new_clip
+    {
+        if backend.register_key(HOTKEY_ID_CLIPBOARD, hk) {
+            active.clipboard = Some((hk, clipboard_spec.trim().to_string()));
+        } else {
+            reg_error = Some(format!(
+                "Could not register clipboard hotkey {} (already in use)",
+                format_hotkey_display(clipboard_spec)
+            ));
+        }
+    }
+
+    let Some(err) = reg_error else {
+        return Ok(());
+    };
+
+    // Roll back any newly registered changed slots before restoring old ones
+    if cap_changed && active.capture.is_some() {
+        backend.unregister_key(HOTKEY_ID_CAPTURE);
+        active.capture = None;
+    }
+    if clip_changed && active.clipboard.is_some() {
+        backend.unregister_key(HOTKEY_ID_CLIPBOARD);
+        active.clipboard = None;
+    }
+
+    let mut rollback_failures = Vec::new();
+    if cap_changed && let Some((old_hk, old_spec)) = old_cap {
+        if backend.register_key(HOTKEY_ID_CAPTURE, old_hk) {
+            active.capture = Some((old_hk, old_spec));
+        } else {
+            rollback_failures.push(format!("capture {}", format_hotkey_display(&old_spec)));
+        }
+    }
+    if clip_changed && let Some((old_hk, old_spec)) = old_clip {
+        if backend.register_key(HOTKEY_ID_CLIPBOARD, old_hk) {
+            active.clipboard = Some((old_hk, old_spec));
+        } else {
+            rollback_failures.push(format!("clipboard {}", format_hotkey_display(&old_spec)));
+        }
+    }
+
+    if rollback_failures.is_empty() {
+        Err(format!("{err}; kept previous hotkeys."))
+    } else {
+        Err(format!(
+            "{err}; rollback also failed for {}.",
+            rollback_failures.join(" and ")
+        ))
     }
 }
 
 pub fn unregister_all(hwnd: HWND) {
-    unsafe {
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_CAPTURE);
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_CLIPBOARD);
-    }
+    let mut backend = Win32Hotkeys::new(hwnd);
+    backend.unregister_key(HOTKEY_ID_CAPTURE);
+    backend.unregister_key(HOTKEY_ID_CLIPBOARD);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    struct FakeHotkeys {
+        registered: HashMap<i32, ParsedHotkey>,
+        occupied_externally: HashSet<ParsedHotkey>,
+        fail_on_restore: HashSet<ParsedHotkey>,
+        register_calls: usize,
+        unregister_calls: usize,
+    }
+
+    impl FakeHotkeys {
+        fn new() -> Self {
+            Self {
+                registered: HashMap::new(),
+                occupied_externally: HashSet::new(),
+                fail_on_restore: HashSet::new(),
+                register_calls: 0,
+                unregister_calls: 0,
+            }
+        }
+    }
+
+    impl std::hash::Hash for ParsedHotkey {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.modifiers.hash(state);
+            self.vk.hash(state);
+        }
+    }
+
+    impl HotkeyBackend for FakeHotkeys {
+        fn register_key(&mut self, id: i32, hk: ParsedHotkey) -> bool {
+            self.register_calls += 1;
+            if self.occupied_externally.contains(&hk)
+                || self.fail_on_restore.contains(&hk)
+                || self.registered.values().any(|&existing| existing == hk)
+            {
+                return false;
+            }
+            self.registered.insert(id, hk);
+            true
+        }
+
+        fn unregister_key(&mut self, id: i32) {
+            self.unregister_calls += 1;
+            self.registered.remove(&id);
+        }
+    }
 
     #[test]
     fn parses_standard_hotkeys() {
@@ -159,7 +359,68 @@ mod tests {
     #[test]
     fn formats_display_labels() {
         assert_eq!(format_hotkey_display("ctrl+alt+w"), "Ctrl+Alt+W");
-        assert_eq!(format_hotkey_display("win+shift+printscreen"), "Win+Shift+PrtSc");
+        assert_eq!(
+            format_hotkey_display("win+shift+printscreen"),
+            "Win+Shift+PrtSc"
+        );
         assert_eq!(format_hotkey_display("f12"), "F12");
+    }
+
+    #[test]
+    fn validates_swaps_skips_unchanged_disables_and_rolls_back() {
+        let mut backend = FakeHotkeys::new();
+        let mut active = ActiveHotkeys::default();
+
+        // Initial apply
+        apply_hotkeys(&mut backend, &mut active, "ctrl+alt+w", "ctrl+alt+v").unwrap();
+        assert_eq!(backend.registered.len(), 2);
+        let calls_after_init = (backend.register_calls, backend.unregister_calls);
+
+        // Unchanged bindings -> zero OS calls
+        apply_hotkeys(&mut backend, &mut active, "CTRL+ALT+W", "ctrl+alt+v").unwrap();
+        assert_eq!(
+            (backend.register_calls, backend.unregister_calls),
+            calls_after_init
+        );
+
+        // Invalid syntax -> leaves existing bindings untouched
+        assert!(apply_hotkeys(&mut backend, &mut active, "ctrl+badkey", "ctrl+alt+v").is_err());
+        assert_eq!(active.effective_specs().capture, "CTRL+ALT+W");
+
+        // Duplicate bindings -> rejected before unregistering
+        assert!(apply_hotkeys(&mut backend, &mut active, "f9", "F9").is_err());
+        assert_eq!(backend.registered.len(), 2);
+
+        // Swap the two shortcuts cleanly
+        apply_hotkeys(&mut backend, &mut active, "ctrl+alt+v", "ctrl+alt+w").unwrap();
+        assert_eq!(
+            backend.registered.get(&HOTKEY_ID_CAPTURE),
+            parse_hotkey("ctrl+alt+v").unwrap().as_ref()
+        );
+        assert_eq!(
+            backend.registered.get(&HOTKEY_ID_CLIPBOARD),
+            parse_hotkey("ctrl+alt+w").unwrap().as_ref()
+        );
+
+        // Occupied shortcut -> rolls back to previous bindings
+        let occupied = parse_hotkey("f10").unwrap().unwrap();
+        backend.occupied_externally.insert(occupied);
+        let err = apply_hotkeys(&mut backend, &mut active, "f9", "f10").unwrap_err();
+        assert!(err.contains("kept previous hotkeys"));
+        assert_eq!(active.effective_specs().capture, "ctrl+alt+v");
+        assert_eq!(active.effective_specs().clipboard, "ctrl+alt+w");
+
+        // Disable one shortcut with empty string
+        apply_hotkeys(&mut backend, &mut active, "ctrl+alt+v", "").unwrap();
+        assert_eq!(backend.registered.len(), 1);
+        assert_eq!(active.effective_specs().clipboard, "");
+
+        // Rollback failure reported accurately and state matches actual OS registrations
+        let old_cap = parse_hotkey("ctrl+alt+v").unwrap().unwrap();
+        backend.fail_on_restore.insert(old_cap);
+        let err = apply_hotkeys(&mut backend, &mut active, "f10", "").unwrap_err();
+        assert!(err.contains("rollback also failed"));
+        assert!(active.capture.is_none());
+        assert!(backend.registered.is_empty());
     }
 }

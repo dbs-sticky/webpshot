@@ -8,21 +8,23 @@ mod startup;
 mod tray;
 mod util;
 mod webp_enc;
+mod worker;
 
-use config::{APP_NAME, Config};
-use hotkey::{HOTKEY_ID_CAPTURE, HOTKEY_ID_CLIPBOARD};
+use clipboard::{ClipboardReadTry, PublishTry};
+use config::{APP_NAME, Config, LoadOutcome, ReloadOutcome};
+use hotkey::{ActiveHotkeys, HOTKEY_ID_CAPTURE, HOTKEY_ID_CLIPBOARD, Win32Hotkeys};
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tray::{
     IDM_AUTO_CONVERT, IDM_CAPTURE, IDM_CAPTURE_DELAYED, IDM_CONVERT_CLIP, IDM_EDIT_CONFIG,
     IDM_OPEN_TEMP, IDM_QUIT, IDM_RELOAD_CONFIG, IDM_STARTUP, NIN_KEYSELECT, NIN_SELECT, TrayHandle,
-    TrayOwner, WM_APP_TRAY,
+    TrayOwner, TrayRetryState, TrayTimerDirective, WM_APP_TRAY,
 };
-use util::{open_path, prune_staging_dir, staging_dir, to_wide, trim_working_set, unique_webp_path};
-use webp_enc::{EncodedWebp, ImageData};
+use util::{open_path, staging_dir, to_wide};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
@@ -38,29 +40,40 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
+use worker::{
+    FreshnessGate, JobId, JobInput, JobOutcome, JobRequest, JobSource, JobWorker, ReadyToPublish,
+};
 
 const OWNER_CLASS: &str = "WebPShotOwnerWindow";
 const MUTEX_NAME: &str = "Local\\WebPShotSingleton";
-const WM_APP_ENCODE_DONE: u32 = WM_APP + 2;
+const WM_APP_JOB_READY: u32 = WM_APP + 2;
+
 const TIMER_AUTO_CLIP: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
 const TIMER_DELAYED_CAPTURE: usize = 3;
+const TIMER_CLIP_READ_RETRY: usize = 4;
+const TIMER_CLIP_WRITE_RETRY: usize = 5;
+
 const DELAYED_CAPTURE_MS: u32 = 5000;
+const CLIP_RETRY_INTERVAL_MS: u32 = 35;
+const CLIP_RETRY_BUDGET: Duration = Duration::from_millis(700);
 const MAX_TRAY_RETRIES: u32 = 30;
 const STAGING_KEEP_COUNT: usize = 20;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
-#[derive(Debug, Clone, Copy)]
-enum EncodeSource {
-    ScreenCapture,
-    ClipboardManual,
-    ClipboardAuto,
+struct PendingClipboardRead {
+    source: JobSource,
+    allow_file_drop: bool,
+    min_stage: u8,
+    expected_seq: Option<u32>,
+    fallback_job: Option<(JobId, u64)>,
+    deadline: Instant,
 }
 
-struct EncodeJobResult {
-    source: EncodeSource,
-    outcome: Result<EncodedWebp, String>,
+struct PendingClipboardWrite {
+    ready: ReadyToPublish,
+    deadline: Instant,
 }
 
 struct AppState {
@@ -68,105 +81,192 @@ struct AppState {
     hwnd: HWND,
     cfg: Config,
     cfg_mtime: Option<SystemTime>,
+    last_invalid_cfg_mtime: Option<SystemTime>,
+    active_hotkeys: ActiveHotkeys,
     tray_handle: TrayHandle,
-    tray_retries: u32,
+    tray_retry: TrayRetryState,
     capturing: bool,
     clip_listener_active: bool,
     last_self_clip_seq: u32,
     last_seen_clip_seq: u32,
+    pending_read: Option<PendingClipboardRead>,
+    pending_write: Option<PendingClipboardWrite>,
+    worker: JobWorker,
 }
 
 impl AppState {
-    fn save_config(&mut self) {
-        if let Ok(mtime) = self.cfg.save() {
-            self.cfg_mtime = mtime;
-        }
+    fn display_config(&self) -> Config {
+        let mut c = self.cfg.clone();
+        let effective = self.active_hotkeys.effective_specs();
+        c.hotkey = effective.capture;
+        c.clipboard_hotkey = effective.clipboard;
+        c
     }
 }
 
-/// Sync the Windows clipboard listener outside of any `RefCell` borrow.
-fn sync_clipboard_listener(cell: &RefCell<AppState>) {
-    let (hwnd, want, active) = {
+/// Sync the Windows clipboard format listener outside of any `RefCell` borrow.
+/// Returns `Err` if enabling the listener failed so callers can keep state consistent.
+fn sync_clipboard_listener(cell: &RefCell<AppState>, want: bool) -> Result<(), String> {
+    let (hwnd, active) = {
         let state = cell.borrow();
-        (
-            state.hwnd,
-            state.cfg.auto_convert_clipboard,
-            state.clip_listener_active,
-        )
+        (state.hwnd, state.clip_listener_active)
     };
 
     if want && !active {
         let seq = clipboard::sequence_number();
+        // SAFETY: `hwnd` is a live top-level owner window created on this thread.
         let ok = unsafe { AddClipboardFormatListener(hwnd) != 0 };
         if ok {
             let mut state = cell.borrow_mut();
             state.last_seen_clip_seq = seq;
             state.clip_listener_active = true;
+            Ok(())
+        } else {
+            Err("Windows AddClipboardFormatListener failed".to_string())
         }
     } else if !want && active {
+        // SAFETY: Removing listener and cancelling pending auto-debounce timer on this thread.
         unsafe {
             let _ = KillTimer(hwnd, TIMER_AUTO_CLIP);
             let _ = RemoveClipboardFormatListener(hwnd);
         }
         cell.borrow_mut().clip_listener_active = false;
+        Ok(())
+    } else {
+        Ok(())
     }
 }
 
-/// Register both hotkeys outside of any `RefCell` borrow.
-fn register_hotkeys(cell: &RefCell<AppState>, notify_on_error: bool) {
-    let (hwnd, tray, hk_cap, hk_clip) = {
+/// Apply hotkeys atomically outside any `RefCell` borrow (R10).
+fn apply_hotkeys_from_specs(
+    cell: &RefCell<AppState>,
+    capture_spec: &str,
+    clipboard_spec: &str,
+    notify_on_error: bool,
+) -> Result<(), String> {
+    let (hwnd, tray, mut active_copy) = {
         let state = cell.borrow();
-        (
-            state.hwnd,
-            state.tray_handle,
-            state.cfg.hotkey.clone(),
-            state.cfg.clipboard_hotkey.clone(),
-        )
+        (state.hwnd, state.tray_handle, state.active_hotkeys.clone())
     };
 
-    let mut errors = Vec::new();
-    if let Err(e) = hotkey::register(hwnd, HOTKEY_ID_CAPTURE, &hk_cap) {
-        errors.push(e);
+    let mut backend = Win32Hotkeys::new(hwnd);
+    let res = hotkey::apply_hotkeys(&mut backend, &mut active_copy, capture_spec, clipboard_spec);
+
+    {
+        let mut state = cell.borrow_mut();
+        state.active_hotkeys = active_copy;
     }
-    if let Err(e) = hotkey::register(hwnd, HOTKEY_ID_CLIPBOARD, &hk_clip) {
-        errors.push(e);
-    }
-    if notify_on_error && !errors.is_empty() {
+
+    if let Err(ref e) = res
+        && notify_on_error
+    {
         tray.notify(
             APP_NAME,
-            &format!("{} — edit config.toml to change hotkeys.", errors.join("; ")),
+            &format!("{e} Edit config.toml to fix hotkeys."),
             false,
         );
     }
+    res
 }
 
-/// Reload config if changed on disk (or forced), applying updates with no borrow held across Win32 calls.
-fn reload_config(cell: &RefCell<AppState>, force: bool) {
-    let updated = {
+/// Invalidate any outstanding automatic clipboard work when auto-convert is disabled (R1).
+fn invalidate_auto_work(cell: &RefCell<AppState>) {
+    let hwnd = {
         let mut state = cell.borrow_mut();
-        if let Some(new_cfg) = Config::reload_if_changed(&mut state.cfg_mtime) {
-            state.cfg = new_cfg;
-            true
-        } else if force {
-            let (new_cfg, mtime) = Config::load();
-            state.cfg = new_cfg;
-            state.cfg_mtime = mtime;
-            true
-        } else {
-            false
+        state.worker.gate().invalidate_auto_jobs();
+        state.worker.drop_pending_auto_jobs();
+
+        if state
+            .pending_read
+            .as_ref()
+            .is_some_and(|r| r.source == JobSource::ClipboardAuto)
+        {
+            state.pending_read = None;
         }
+        if state
+            .pending_write
+            .as_ref()
+            .is_some_and(|w| w.ready.source == JobSource::ClipboardAuto)
+        {
+            // Dropping PendingClipboardWrite cleans up its unpublished StagedFile
+            state.pending_write = None;
+        }
+        state.hwnd
+    };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_AUTO_CLIP);
+    }
+}
+
+/// Reload config if changed on disk (or forced), retaining last valid config on errors (R9, R10, R11).
+fn reload_config(cell: &RefCell<AppState>, force: bool) {
+    let (last_mtime, last_invalid_mtime, tray) = {
+        let state = cell.borrow();
+        (
+            state.cfg_mtime,
+            state.last_invalid_cfg_mtime,
+            state.tray_handle,
+        )
     };
 
-    if updated {
-        register_hotkeys(cell, true);
-        sync_clipboard_listener(cell);
-        let (tray, cfg) = {
-            let state = cell.borrow();
-            (state.tray_handle, state.cfg.clone())
-        };
-        tray.refresh(&cfg);
-        if force {
-            tray.notify(APP_NAME, "Settings reloaded.", false);
+    let path = Config::config_path();
+    match Config::reload_from(&path, last_mtime, force) {
+        ReloadOutcome::Unchanged => {}
+        ReloadOutcome::Failed { mtime, error } => {
+            let should_notify = force || mtime != last_invalid_mtime;
+            cell.borrow_mut().last_invalid_cfg_mtime = mtime;
+            if should_notify {
+                tray.notify(
+                    APP_NAME,
+                    &format!("Settings not reloaded (keeping previous): {error}"),
+                    false,
+                );
+            }
+        }
+        ReloadOutcome::Reloaded {
+            config: mut new_cfg,
+            mtime,
+        } => {
+            let (old_auto, old_cfg) = {
+                let state = cell.borrow();
+                (state.cfg.auto_convert_clipboard, state.cfg.clone())
+            };
+
+            let hk_res =
+                apply_hotkeys_from_specs(cell, &new_cfg.hotkey, &new_cfg.clipboard_hotkey, true);
+            if hk_res.is_err() {
+                // Keep displayed hotkeys consistent with what is actually registered
+                let effective = cell.borrow().active_hotkeys.effective_specs();
+                new_cfg.hotkey = effective.capture;
+                new_cfg.clipboard_hotkey = effective.clipboard;
+            }
+
+            let listener_res = sync_clipboard_listener(cell, new_cfg.auto_convert_clipboard);
+            if let Err(ref e) = listener_res {
+                new_cfg.auto_convert_clipboard = old_auto;
+                tray.notify(
+                    APP_NAME,
+                    &format!("Could not enable auto-convert clipboard listener: {e}"),
+                    false,
+                );
+            } else if old_auto && !new_cfg.auto_convert_clipboard {
+                invalidate_auto_work(cell);
+            }
+
+            let display_cfg = {
+                let mut state = cell.borrow_mut();
+                state.cfg = new_cfg;
+                state.cfg_mtime = mtime;
+                state.last_invalid_cfg_mtime = None;
+                state.display_config()
+            };
+            tray.refresh(&display_cfg);
+
+            if force && hk_res.is_ok() && listener_res.is_ok() {
+                tray.notify(APP_NAME, "Settings reloaded.", false);
+            } else if force && old_cfg == display_cfg && hk_res.is_err() {
+                // Already notified hotkey error above; avoid false success toast
+            }
         }
     }
 }
@@ -185,26 +285,61 @@ fn maybe_notify(cell: &RefCell<AppState>, body: &str) {
     }
 }
 
-fn spawn_encode(cell: &RefCell<AppState>, img: ImageData, source: EncodeSource) {
-    let (hwnd_raw, lossy_q, effort) = {
-        let state = cell.borrow();
-        (
-            state.hwnd as usize,
-            state.cfg.lossy_quality,
-            state.cfg.webp_effort,
-        )
+fn cancel_pending_read(cell: &RefCell<AppState>) {
+    let hwnd = {
+        let mut state = cell.borrow_mut();
+        state.pending_read = None;
+        state.hwnd
+    };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_CLIP_READ_RETRY);
+    }
+}
+
+fn cancel_pending_write(cell: &RefCell<AppState>) {
+    let hwnd = {
+        let mut state = cell.borrow_mut();
+        state.pending_write = None;
+        state.hwnd
+    };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_CLIP_WRITE_RETRY);
+    }
+}
+
+fn submit_job(
+    cell: &RefCell<AppState>,
+    source: JobSource,
+    expected_seq: u32,
+    input: JobInput,
+    existing_job: Option<(JobId, u64)>,
+) {
+    // Superseding any older pending clipboard write immediately releases its unpublished StagedFile
+    cancel_pending_write(cell);
+
+    let state = cell.borrow();
+    let (id, auto_gen) = match existing_job {
+        Some((id, ag)) => {
+            if !state.worker.gate().is_job_eligible(id, source, ag) {
+                return;
+            }
+            (id, ag)
+        }
+        None => state.worker.gate().accept_job(),
     };
 
-    std::thread::spawn(move || {
-        let outcome = webp_enc::encode_best_webp(&img, lossy_q, effort);
-        let boxed = Box::new(EncodeJobResult { source, outcome });
-        let ptr = Box::into_raw(boxed) as LPARAM;
-        unsafe {
-            if PostMessageW(hwnd_raw as HWND, WM_APP_ENCODE_DONE, 0, ptr) == 0 {
-                let _ = Box::from_raw(ptr as *mut EncodeJobResult);
-            }
-        }
-    });
+    let req = JobRequest {
+        id,
+        source,
+        auto_gen,
+        expected_seq,
+        input,
+        lossy_quality: state.cfg.lossy_quality,
+        webp_effort: state.cfg.webp_effort,
+        staging_dir: staging_dir(),
+        keep_count: STAGING_KEEP_COUNT,
+    };
+    let _ = state.worker.submit(req);
 }
 
 fn run_capture(cell: &RefCell<AppState>) {
@@ -234,116 +369,356 @@ fn run_capture(cell: &RefCell<AppState>) {
     cell.borrow_mut().capturing = false;
 
     match grabbed {
-        Ok(Some(img)) => spawn_encode(cell, img, EncodeSource::ScreenCapture),
-        Ok(None) => trim_working_set(),
+        Ok(Some(selection)) => {
+            cancel_pending_read(cell);
+            submit_job(
+                cell,
+                JobSource::ScreenCapture,
+                selection.clipboard_seq,
+                JobInput::Image(selection.image),
+                None,
+            );
+        }
+        Ok(None) => {
+            // Cancelled capture must never publish or disrupt existing clipboard
+        }
         Err(e) => {
-            trim_working_set();
             tray.notify(APP_NAME, &format!("Capture failed: {e}"), false);
         }
     }
 }
 
-fn convert_clipboard(cell: &RefCell<AppState>, source: EncodeSource) {
-    {
-        if cell.borrow().capturing {
-            return;
-        }
+fn start_clipboard_read(
+    cell: &RefCell<AppState>,
+    source: JobSource,
+    min_stage: u8,
+    expected_seq: Option<u32>,
+    fallback_job: Option<(JobId, u64)>,
+) {
+    if cell.borrow().capturing {
+        return;
     }
-    if matches!(source, EncodeSource::ClipboardManual) {
+    if matches!(source, JobSource::ClipboardManual) && fallback_job.is_none() {
         reload_config(cell, false);
     }
 
-    let (hwnd, tray) = {
+    let pending = PendingClipboardRead {
+        source,
+        allow_file_drop: matches!(source, JobSource::ClipboardManual),
+        min_stage,
+        expected_seq,
+        fallback_job,
+        deadline: Instant::now() + CLIP_RETRY_BUDGET,
+    };
+    attempt_clipboard_read(cell, pending);
+}
+
+fn attempt_clipboard_read(cell: &RefCell<AppState>, pending: PendingClipboardRead) {
+    let (hwnd, tray, still_valid) = {
         let state = cell.borrow();
-        (state.hwnd, state.tray_handle)
+        let ok = if state.capturing {
+            false
+        } else if let Some((id, ag)) = pending.fallback_job {
+            state.worker.gate().is_job_eligible(id, pending.source, ag)
+        } else if pending.source == JobSource::ClipboardAuto {
+            state.cfg.auto_convert_clipboard
+        } else {
+            true
+        };
+        (state.hwnd, state.tray_handle, ok)
     };
 
-    // No borrow held while OpenClipboard / GetClipboardData runs
-    let allow_file_drop = matches!(source, EncodeSource::ClipboardManual);
-    match clipboard::read_image(hwnd, allow_file_drop) {
-        Ok(Some(img)) => spawn_encode(cell, img, source),
-        Ok(None) => {
-            if matches!(source, EncodeSource::ClipboardManual) {
+    if !still_valid {
+        cancel_pending_read(cell);
+        return;
+    }
+
+    // Single non-blocking OpenClipboard attempt (R2)
+    match clipboard::try_snapshot_clipboard(
+        hwnd,
+        pending.allow_file_drop,
+        pending.min_stage,
+        pending.expected_seq,
+    ) {
+        ClipboardReadTry::Ready(snapshot) => {
+            cancel_pending_read(cell);
+            submit_job(
+                cell,
+                pending.source,
+                snapshot.sequence,
+                JobInput::ClipboardRaw {
+                    payload: snapshot.payload,
+                    stage: snapshot.stage,
+                },
+                pending.fallback_job,
+            );
+        }
+        ClipboardReadTry::Busy => {
+            if Instant::now() < pending.deadline {
+                cell.borrow_mut().pending_read = Some(pending);
+                unsafe {
+                    SetTimer(hwnd, TIMER_CLIP_READ_RETRY, CLIP_RETRY_INTERVAL_MS, None);
+                }
+            } else {
+                cancel_pending_read(cell);
+                if matches!(pending.source, JobSource::ClipboardManual) {
+                    tray.notify(APP_NAME, "Clipboard read failed: Clipboard is busy", false);
+                }
+            }
+        }
+        ClipboardReadTry::Empty => {
+            cancel_pending_read(cell);
+            if matches!(pending.source, JobSource::ClipboardManual)
+                && pending.fallback_job.is_none()
+            {
                 maybe_notify(cell, "No image on clipboard to convert.");
             }
         }
-        Err(e) => {
-            if matches!(source, EncodeSource::ClipboardManual) {
+        ClipboardReadTry::Error(e) => {
+            cancel_pending_read(cell);
+            if matches!(pending.source, JobSource::ClipboardManual) {
                 tray.notify(APP_NAME, &format!("Clipboard read failed: {e}"), false);
             }
         }
     }
 }
 
-fn finish_encode(cell: &RefCell<AppState>, job: EncodeJobResult) {
-    let (hwnd, tray, cfg) = {
-        let state = cell.borrow();
-        (state.hwnd, state.tray_handle, state.cfg.clone())
+fn handle_completed_job(cell: &RefCell<AppState>) {
+    let outcome = cell.borrow().worker.take_completed();
+    let Some(outcome) = outcome else {
+        return;
     };
 
-    // Stage to %TEMP%\WebPShot and put the .webp file on the clipboard (CF_HDROP)
-    // so the target app (Explorer, Discord, note apps, etc.) handles importing/saving on paste.
-    match job.outcome {
-        Ok(encoded) => {
-            let dir = staging_dir();
-            if let Err(e) = fs::create_dir_all(&dir) {
+    match outcome {
+        JobOutcome::Ready(ready) => {
+            let pending = PendingClipboardWrite {
+                ready,
+                deadline: Instant::now() + CLIP_RETRY_BUDGET,
+            };
+            attempt_clipboard_write(cell, pending);
+        }
+        JobOutcome::NeedsClipboardFallback {
+            id,
+            source,
+            auto_gen,
+            expected_seq,
+            next_stage,
+        } => {
+            let fresh = {
+                let state = cell.borrow();
+                state.worker.gate().is_fresh(
+                    id,
+                    source,
+                    auto_gen,
+                    expected_seq,
+                    clipboard::sequence_number(),
+                )
+            };
+            if fresh {
+                start_clipboard_read(
+                    cell,
+                    source,
+                    next_stage,
+                    Some(expected_seq),
+                    Some((id, auto_gen)),
+                );
+            }
+        }
+        JobOutcome::Empty {
+            id,
+            source,
+            auto_gen,
+        } => {
+            let current = {
+                let state = cell.borrow();
+                state.worker.gate().is_job_eligible(id, source, auto_gen)
+            };
+            if current && matches!(source, JobSource::ClipboardManual) {
+                maybe_notify(cell, "No image on clipboard to convert.");
+            }
+        }
+        JobOutcome::Stale => {}
+        JobOutcome::Error {
+            id,
+            source,
+            auto_gen,
+            message,
+        } => {
+            let (tray, show) = {
+                let state = cell.borrow();
+                let eligible = state.worker.gate().is_job_eligible(id, source, auto_gen);
+                (
+                    state.tray_handle,
+                    eligible && !matches!(source, JobSource::ClipboardAuto),
+                )
+            };
+            if show {
+                tray.notify(APP_NAME, &message, false);
+            }
+        }
+    }
+}
+
+fn attempt_clipboard_write(cell: &RefCell<AppState>, mut pending: PendingClipboardWrite) {
+    let (hwnd, tray, cfg, pre_fresh) = {
+        let state = cell.borrow();
+        let fresh = state.worker.gate().is_fresh(
+            pending.ready.id,
+            pending.ready.source,
+            pending.ready.auto_gen,
+            pending.ready.expected_seq,
+            clipboard::sequence_number(),
+        );
+        (state.hwnd, state.tray_handle, state.cfg.clone(), fresh)
+    };
+
+    if !pre_fresh {
+        // Stale before opening clipboard -> drop `pending` (deletes unpublished StagedFile), no toast
+        cancel_pending_write(cell);
+        drop(pending);
+        return;
+    }
+
+    let id = pending.ready.id;
+    let source = pending.ready.source;
+    let auto_gen = pending.ready.auto_gen;
+    let expected_seq = pending.ready.expected_seq;
+
+    let res = clipboard::try_publish_hdrop_if_fresh(
+        hwnd,
+        &pending.ready.hdrop_payload,
+        expected_seq,
+        || {
+            cell.borrow()
+                .worker
+                .gate()
+                .is_job_eligible(id, source, auto_gen)
+        },
+    );
+
+    match res {
+        PublishTry::Published(new_seq) => {
+            pending.ready.staged_file.mark_published();
+            cancel_pending_write(cell);
+            {
+                let mut state = cell.borrow_mut();
+                state.last_self_clip_seq = new_seq;
+                state.last_seen_clip_seq = new_seq;
+            }
+            let kb = (pending.ready.byte_len as f64) / 1024.0;
+            let codec = if pending.ready.used_lossless {
+                "lossless"
+            } else {
+                "lossy"
+            };
+            let prefix = match source {
+                JobSource::ClipboardAuto => "Auto-converted — ",
+                JobSource::ClipboardManual => "Converted — ",
+                JobSource::ScreenCapture => "",
+            };
+            if cfg.notifications {
                 tray.notify(
                     APP_NAME,
-                    &format!("Could not create temp staging folder: {e}"),
+                    &format!("{prefix}WebP ready to paste ({kb:.0} KB, {codec})"),
+                    cfg.notification_sound,
+                );
+            }
+        }
+        PublishTry::Stale => {
+            cancel_pending_write(cell);
+            drop(pending);
+        }
+        PublishTry::Busy => {
+            if Instant::now() < pending.deadline {
+                cell.borrow_mut().pending_write = Some(pending);
+                unsafe {
+                    SetTimer(hwnd, TIMER_CLIP_WRITE_RETRY, CLIP_RETRY_INTERVAL_MS, None);
+                }
+            } else {
+                cancel_pending_write(cell);
+                drop(pending);
+                if !matches!(source, JobSource::ClipboardAuto) {
+                    tray.notify(APP_NAME, "Encoded WebP, but clipboard stayed busy.", false);
+                }
+            }
+        }
+        PublishTry::Error(e) => {
+            cancel_pending_write(cell);
+            drop(pending);
+            if !matches!(source, JobSource::ClipboardAuto) {
+                tray.notify(
+                    APP_NAME,
+                    &format!("Encoded WebP, but clipboard failed: {e}"),
                     false,
                 );
-                trim_working_set();
-                return;
             }
+        }
+    }
+}
 
-            let path = unique_webp_path(&dir);
-            if let Err(e) = fs::write(&path, &encoded.bytes) {
-                tray.notify(APP_NAME, &format!("Could not save temp WebP: {e}"), false);
-                trim_working_set();
-                return;
+fn toggle_auto_convert(cell: &RefCell<AppState>) {
+    let (tray, old_cfg, target) = {
+        let state = cell.borrow();
+        (
+            state.tray_handle,
+            state.cfg.clone(),
+            !state.cfg.auto_convert_clipboard,
+        )
+    };
+
+    let mut new_cfg = old_cfg.clone();
+    new_cfg.auto_convert_clipboard = target;
+
+    // R11 + R9: First verify we can persist without clobbering invalid TOML, and activate listener
+    if target && let Err(e) = sync_clipboard_listener(cell, true) {
+        tray.notify(
+            APP_NAME,
+            &format!("Could not enable auto-convert clipboard images: {e}"),
+            false,
+        );
+        return;
+    }
+
+    match new_cfg.save_preserving_invalid_file() {
+        Ok(mtime) => {
+            if !target {
+                let _ = sync_clipboard_listener(cell, false);
+                invalidate_auto_work(cell);
             }
-            prune_staging_dir(&dir, STAGING_KEEP_COUNT);
+            let display_cfg = {
+                let mut state = cell.borrow_mut();
+                state.cfg = new_cfg.clone();
+                state.cfg_mtime = mtime;
+                state.last_invalid_cfg_mtime = None;
+                state.display_config()
+            };
+            tray.refresh(&display_cfg);
 
-            match clipboard::copy_file(hwnd, &path) {
-                Ok(seq) => {
-                    {
-                        let mut state = cell.borrow_mut();
-                        state.last_self_clip_seq = seq;
-                        state.last_seen_clip_seq = seq;
-                    }
-                    let kb = (encoded.bytes.len() as f64) / 1024.0;
-                    let codec = if encoded.used_lossless {
-                        "lossless"
-                    } else {
-                        "lossy"
-                    };
-                    let prefix = match job.source {
-                        EncodeSource::ClipboardAuto => "Auto-converted — ",
-                        EncodeSource::ClipboardManual => "Converted — ",
-                        EncodeSource::ScreenCapture => "",
-                    };
-                    if cfg.notifications {
-                        tray.notify(
-                            APP_NAME,
-                            &format!("{prefix}WebP ready to paste ({kb:.0} KB, {codec})"),
-                            cfg.notification_sound,
-                        );
-                    }
-                }
-                Err(e) => {
-                    tray.notify(
-                        APP_NAME,
-                        &format!("Encoded WebP, but clipboard failed: {e}"),
-                        false,
-                    );
-                }
+            let state_str = if target {
+                "enabled (copied images will convert to WebP automatically)"
+            } else {
+                "disabled"
+            };
+            if new_cfg.notifications {
+                tray.notify(
+                    APP_NAME,
+                    &format!("Auto-convert clipboard images {state_str}."),
+                    new_cfg.notification_sound,
+                );
             }
         }
         Err(e) => {
-            tray.notify(APP_NAME, &format!("WebP encode failed: {e}"), false);
+            // Roll back listener if we had just enabled it
+            if target {
+                let _ = sync_clipboard_listener(cell, false);
+            }
+            tray.notify(
+                APP_NAME,
+                &format!("Could not save auto-convert toggle: {e}"),
+                false,
+            );
         }
     }
-    trim_working_set();
 }
 
 fn handle_menu_command(cell: &RefCell<AppState>, cmd: u32) {
@@ -362,29 +737,8 @@ fn handle_menu_command(cell: &RefCell<AppState>, cmd: u32) {
             }
             maybe_notify(cell, "Capturing in 5 seconds...");
         }
-        IDM_CONVERT_CLIP => convert_clipboard(cell, EncodeSource::ClipboardManual),
-        IDM_AUTO_CONVERT => {
-            let (tray, cfg) = {
-                let mut state = cell.borrow_mut();
-                state.cfg.auto_convert_clipboard = !state.cfg.auto_convert_clipboard;
-                state.save_config();
-                (state.tray_handle, state.cfg.clone())
-            };
-            sync_clipboard_listener(cell);
-            tray.refresh(&cfg);
-            let state_str = if cfg.auto_convert_clipboard {
-                "enabled (copied images will convert to WebP automatically)"
-            } else {
-                "disabled"
-            };
-            if cfg.notifications {
-                tray.notify(
-                    APP_NAME,
-                    &format!("Auto-convert clipboard images {state_str}."),
-                    cfg.notification_sound,
-                );
-            }
-        }
+        IDM_CONVERT_CLIP => start_clipboard_read(cell, JobSource::ClipboardManual, 0, None, None),
+        IDM_AUTO_CONVERT => toggle_auto_convert(cell),
         IDM_STARTUP => {
             let tray = cell.borrow().tray_handle;
             let target = !startup::is_enabled();
@@ -400,7 +754,21 @@ fn handle_menu_command(cell: &RefCell<AppState>, cmd: u32) {
         IDM_EDIT_CONFIG => {
             let cfg_path = Config::config_path();
             if !cfg_path.exists() {
-                cell.borrow_mut().save_config();
+                let (cfg, tray) = {
+                    let state = cell.borrow();
+                    (state.cfg.clone(), state.tray_handle)
+                };
+                match cfg.save_to(&cfg_path) {
+                    Ok(mtime) => cell.borrow_mut().cfg_mtime = mtime,
+                    Err(e) => {
+                        tray.notify(
+                            APP_NAME,
+                            &format!("Could not create config.toml: {e}"),
+                            false,
+                        );
+                        return;
+                    }
+                }
             }
             open_path(&cfg_path);
         }
@@ -412,6 +780,20 @@ fn handle_menu_command(cell: &RefCell<AppState>, cmd: u32) {
             }
         }
         _ => {}
+    }
+}
+
+fn kill_all_timers(hwnd: HWND) {
+    unsafe {
+        for id in [
+            TIMER_AUTO_CLIP,
+            TIMER_TRAY_RETRY,
+            TIMER_DELAYED_CAPTURE,
+            TIMER_CLIP_READ_RETRY,
+            TIMER_CLIP_WRITE_RETRY,
+        ] {
+            let _ = KillTimer(hwnd, id);
+        }
     }
 }
 
@@ -488,21 +870,47 @@ fn main() {
         return;
     }
 
-    let (cfg, cfg_mtime) = Config::load();
+    let (cfg, cfg_mtime, initial_cfg_error) = match Config::load() {
+        LoadOutcome::Loaded { config, mtime } => (config, mtime, None),
+        LoadOutcome::InvalidOnDisk {
+            config,
+            mtime,
+            error,
+        } => (config, mtime, Some(error)),
+    };
+
     let tray_owner = TrayOwner::new(hinstance, hwnd);
     let tray_handle = tray_owner.handle();
+
+    let gate = Arc::new(FreshnessGate::new());
+    let hwnd_raw = hwnd as usize;
+    let worker = JobWorker::spawn(gate, move || {
+        // SAFETY: `worker.shutdown()` joins this thread before `hwnd` or `AppState` is freed.
+        unsafe {
+            let _ = PostMessageW(hwnd_raw as HWND, WM_APP_JOB_READY, 0, 0);
+        }
+    });
 
     let state = AppState {
         hinstance,
         hwnd,
         cfg: cfg.clone(),
         cfg_mtime,
+        last_invalid_cfg_mtime: if initial_cfg_error.is_some() {
+            cfg_mtime
+        } else {
+            None
+        },
+        active_hotkeys: ActiveHotkeys::default(),
         tray_handle,
-        tray_retries: 0,
+        tray_retry: TrayRetryState::default(),
         capturing: false,
         clip_listener_active: false,
         last_self_clip_seq: 0,
         last_seen_clip_seq: clipboard::sequence_number(),
+        pending_read: None,
+        pending_write: None,
+        worker,
     };
 
     let state_ptr = Box::into_raw(Box::new(RefCell::new(state)));
@@ -513,17 +921,40 @@ fn main() {
     let cell = unsafe { &*state_ptr };
 
     // Add tray icon; if Explorer isn't ready yet right after boot, retry every 1s via timer
-    if !tray_handle.add(&cfg) {
+    let added = tray_handle.add(&cfg);
+    if cell
+        .borrow_mut()
+        .tray_retry
+        .on_initial_or_taskbar_created(added)
+        == TrayTimerDirective::Start
+    {
         unsafe {
             SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
         }
     }
 
-    register_hotkeys(cell, true);
-    sync_clipboard_listener(cell);
+    if let Some(err) = initial_cfg_error {
+        tray_handle.notify(
+            APP_NAME,
+            &format!("Using default settings (config.toml invalid): {err}"),
+            false,
+        );
+    }
 
-    // Hint trim right after startup initialization
-    trim_working_set();
+    let _ = apply_hotkeys_from_specs(cell, &cfg.hotkey, &cfg.clipboard_hotkey, true);
+    if cfg.auto_convert_clipboard
+        && let Err(e) = sync_clipboard_listener(cell, true)
+    {
+        cell.borrow_mut().cfg.auto_convert_clipboard = false;
+        tray_handle.notify(
+            APP_NAME,
+            &format!("Auto-convert clipboard listener failed at startup: {e}"),
+            false,
+        );
+    }
+
+    let display_cfg = cell.borrow().display_config();
+    tray_handle.refresh(&display_cfg);
 
     // Pure event-driven Win32 loop: 0% CPU and 0 wakeups while idle
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -534,11 +965,15 @@ fn main() {
         }
     }
 
-    // Clean shutdown
+    // Clean shutdown: stop timers, join worker before freeing state or icons (R3)
     unsafe {
+        kill_all_timers(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let owned_cell = Box::from_raw(state_ptr);
-        let owned = owned_cell.into_inner();
+        let mut owned = owned_cell.into_inner();
+        owned.pending_read = None;
+        owned.pending_write = None;
+        owned.worker.shutdown();
         hotkey::unregister_all(hwnd);
         if owned.clip_listener_active {
             let _ = RemoveClipboardFormatListener(hwnd);
@@ -555,6 +990,7 @@ unsafe extern "system" fn owner_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: `GWLP_USERDATA` points to live `RefCell<AppState>` until cleared after message loop exits.
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AppState>;
         if ptr.is_null() {
@@ -564,12 +1000,24 @@ unsafe extern "system" fn owner_wnd_proc(
 
         let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
         if taskbar_msg != 0 && msg == taskbar_msg {
+            // R12: Reset retry counter and restart bounded retries if immediate add fails
             let (tray, cfg) = {
                 let state = cell.borrow();
-                (state.tray_handle, state.cfg.clone())
+                (state.tray_handle, state.display_config())
             };
-            if tray.add(&cfg) {
-                let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
+            let added = tray.add(&cfg);
+            match cell
+                .borrow_mut()
+                .tray_retry
+                .on_initial_or_taskbar_created(added)
+            {
+                TrayTimerDirective::Stop => {
+                    let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
+                }
+                TrayTimerDirective::Start => {
+                    SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
+                }
+                TrayTimerDirective::KeepRunning => {}
             }
             return 0;
         }
@@ -578,7 +1026,9 @@ unsafe extern "system" fn owner_wnd_proc(
             WM_HOTKEY => {
                 match wparam as i32 {
                     HOTKEY_ID_CAPTURE => run_capture(cell),
-                    HOTKEY_ID_CLIPBOARD => convert_clipboard(cell, EncodeSource::ClipboardManual),
+                    HOTKEY_ID_CLIPBOARD => {
+                        start_clipboard_read(cell, JobSource::ClipboardManual, 0, None, None)
+                    }
                     _ => {}
                 }
                 0
@@ -591,7 +1041,7 @@ unsafe extern "system" fn owner_wnd_proc(
                         reload_config(cell, false);
                         let (cfg_snap, startup_on) = {
                             let state = cell.borrow();
-                            (state.cfg.clone(), startup::is_enabled())
+                            (state.display_config(), startup::is_enabled())
                         };
                         let cmd = tray::show_context_menu(hwnd, &cfg_snap, startup_on);
                         if cmd != 0 {
@@ -626,45 +1076,63 @@ unsafe extern "system" fn owner_wnd_proc(
                 0
             }
             WM_TIMER => {
-                if wparam == TIMER_AUTO_CLIP {
-                    KillTimer(hwnd, TIMER_AUTO_CLIP);
-                    let should_convert = {
-                        let state = cell.borrow();
-                        state.cfg.auto_convert_clipboard
-                            && !state.capturing
-                            && clipboard::has_convertible_image(true)
-                            && clipboard::sequence_number() != state.last_self_clip_seq
-                    };
-                    if should_convert {
-                        convert_clipboard(cell, EncodeSource::ClipboardAuto);
+                match wparam {
+                    TIMER_AUTO_CLIP => {
+                        KillTimer(hwnd, TIMER_AUTO_CLIP);
+                        let should_convert = {
+                            let state = cell.borrow();
+                            state.cfg.auto_convert_clipboard
+                                && !state.capturing
+                                && clipboard::has_convertible_image(true)
+                                && clipboard::sequence_number() != state.last_self_clip_seq
+                        };
+                        if should_convert {
+                            start_clipboard_read(cell, JobSource::ClipboardAuto, 0, None, None);
+                        }
                     }
-                } else if wparam == TIMER_DELAYED_CAPTURE {
-                    KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
-                    run_capture(cell);
-                } else if wparam == TIMER_TRAY_RETRY {
-                    let (tray, cfg, give_up) = {
-                        let mut state = cell.borrow_mut();
-                        state.tray_retries += 1;
-                        (
-                            state.tray_handle,
-                            state.cfg.clone(),
-                            state.tray_retries >= MAX_TRAY_RETRIES,
-                        )
-                    };
-                    if tray.add(&cfg) || give_up {
-                        KillTimer(hwnd, TIMER_TRAY_RETRY);
+                    TIMER_DELAYED_CAPTURE => {
+                        KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
+                        run_capture(cell);
                     }
+                    TIMER_CLIP_READ_RETRY => {
+                        KillTimer(hwnd, TIMER_CLIP_READ_RETRY);
+                        let pending = cell.borrow_mut().pending_read.take();
+                        if let Some(p) = pending {
+                            attempt_clipboard_read(cell, p);
+                        }
+                    }
+                    TIMER_CLIP_WRITE_RETRY => {
+                        KillTimer(hwnd, TIMER_CLIP_WRITE_RETRY);
+                        let pending = cell.borrow_mut().pending_write.take();
+                        if let Some(p) = pending {
+                            attempt_clipboard_write(cell, p);
+                        }
+                    }
+                    TIMER_TRAY_RETRY => {
+                        let (tray, cfg) = {
+                            let state = cell.borrow();
+                            (state.tray_handle, state.display_config())
+                        };
+                        let added = tray.add(&cfg);
+                        if cell
+                            .borrow_mut()
+                            .tray_retry
+                            .on_retry_tick(added, MAX_TRAY_RETRIES)
+                            == TrayTimerDirective::Stop
+                        {
+                            KillTimer(hwnd, TIMER_TRAY_RETRY);
+                        }
+                    }
+                    _ => {}
                 }
                 0
             }
-            WM_APP_ENCODE_DONE => {
-                if lparam != 0 {
-                    let job = Box::from_raw(lparam as *mut EncodeJobResult);
-                    finish_encode(cell, *job);
-                }
+            WM_APP_JOB_READY => {
+                handle_completed_job(cell);
                 0
             }
             WM_DESTROY => {
+                kill_all_timers(hwnd);
                 PostQuitMessage(0);
                 0
             }

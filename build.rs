@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.1.0.0" processorArchitecture="*" name="WebPShot" type="win32"/>
+  <assemblyIdentity version="1.1.1.0" processorArchitecture="*" name="WebPShot" type="win32"/>
   <description>WebPShot - Screen capture and clipboard to WebP</description>
   <dependency>
     <dependentAssembly>
@@ -207,8 +207,8 @@ fn main() {
 1 24 "{manifest}"
 
 1 VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,1,1,0
+PRODUCTVERSION 1,1,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -221,11 +221,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WebPShot"
             VALUE "FileDescription", "WebPShot - Screen capture and clipboard to WebP"
-            VALUE "FileVersion", "1.1.0.0"
+            VALUE "FileVersion", "1.1.1.0"
             VALUE "InternalName", "webpshot"
             VALUE "OriginalFilename", "webpshot.exe"
             VALUE "ProductName", "WebPShot"
-            VALUE "ProductVersion", "1.1.0.0"
+            VALUE "ProductVersion", "1.1.1.0"
         END
     END
     BLOCK "VarFileInfo"
