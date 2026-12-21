@@ -1,0 +1,51 @@
+# WebPShot
+
+A tiny, native Windows 11 system-tray utility (written in Rust + Win32 with statically linked `libwebp`) for capturing screen regions or windows — or converting images already on your clipboard — directly into compact `.webp` files ready to paste anywhere.
+
+## Download
+
+Grab the latest standalone `webpshot.exe` from the [Releases](https://github.com/dbs-sticky/webpshot/releases/latest) page.
+
+- **Single self-contained executable (~1 MB)** — no installer, no Python/runtime, no external DLLs.
+- Because the binary is unsigned, Windows SmartScreen may prompt *"Windows protected your PC"* on first run: click **More info → Run anyway**.
+
+## Features
+
+- **Region & window-hover capture (`Ctrl+Alt+W` or left-click the tray icon):**
+  - Freezes all monitors with a smooth dimmed overlay and DPI-aware dimension badge.
+  - **Hover over any window and click once** (or press `Enter`/`Space`) to snap its exact visible DWM bounds (excluding invisible Windows 11 shadow borders).
+  - **Click and drag** to crop any free rectangle.
+  - `Esc` or right-click cancels.
+- **Clipboard image → WebP (`Ctrl+Alt+V`):**
+  - Copy any image (Windows Snipping Tool `Win+Shift+S`, browser *Copy image*, etc.) and press `Ctrl+Alt+V` to replace it on the clipboard with a compressed `.webp` file (preserving transparency for RGBA images).
+  - Optional **"Auto-convert clipboard images"** toggle in the tray menu (adds a green dot to the tray icon while active) to convert copied images automatically.
+- **Smallest-size WebP encoding:** Encodes lossless and lossy (`q90`) **in parallel** on two threads and keeps whichever is smaller.
+- **Paste-first workflow:** Stages files in `%TEMP%\WebPShot\` (automatically pruning older files beyond the newest 20) and places the `.webp` file on the clipboard (`CF_HDROP`) so pasting into note apps, Discord, Slack, Explorer, or email imports the WebP directly.
+- **Ultra-lean native Win11 integration:** `PerMonitorV2` DPI awareness, dark-mode context menu, boot-time tray recovery, single-instance lock, optional **Start with Windows**, < 2 MB idle RAM, and zero idle CPU wakeups.
+
+## Configuration
+
+Right-click the tray icon and choose **Edit settings...** to open `%APPDATA%\WebPShot\config.toml` (settings reload automatically when you reopen the tray menu or click **Reload settings**):
+
+```toml
+hotkey = "ctrl+alt+w"
+clipboard_hotkey = "ctrl+alt+v"
+lossy_quality = 90
+webp_effort = 4
+auto_convert_clipboard = false
+notifications = true
+notification_sound = false
+```
+
+Set a hotkey to `""` to disable it.
+
+## Building from source
+
+Requires the Rust MSVC toolchain (`x86_64-pc-windows-msvc`) and Visual Studio C++ Build Tools on Windows:
+
+```powershell
+cargo test
+cargo build --release
+```
+
+The standalone binary is produced at `target\release\webpshot.exe` (with the MSVC runtime statically linked via `.cargo\config.toml`).
