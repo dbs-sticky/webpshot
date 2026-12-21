@@ -11,9 +11,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
     CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteDC,
-    DeleteObject, EndPaint, FF_SWISS, FillRect, GetDC, GetTextExtentPoint32W, HBITMAP, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect,
-    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    DeleteObject, EndPaint, FF_SWISS, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
+    HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect, SRCCOPY,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -491,7 +492,7 @@ impl OverlayState {
                 // Dimension + hint pill badge
                 let label = if is_window_hover {
                     format!(
-                        "{} \u{00D7} {}  \u{00B7}  Click to snap, drag to crop",
+                        "{} \u{00D7} {}  \u{00B7}  Click to snap, drag to crop, F for monitor",
                         r.width(),
                         r.height()
                     )
@@ -501,6 +502,21 @@ impl OverlayState {
                 draw_badge(back, self.badge_font, r, &label, w, h);
             } else {
                 BitBlt(back, 0, 0, w, h, self.screen.hdc_dim, 0, 0, SRCCOPY);
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                let mon = monitor_rect_at_screen_pt(
+                    pt,
+                    self.screen.vx,
+                    self.screen.vy,
+                    w,
+                    h,
+                );
+                draw_centered_hint(
+                    back,
+                    self.badge_font,
+                    mon,
+                    "Drag to crop  \u{00B7}  F for full monitor  \u{00B7}  Esc to cancel",
+                );
             }
 
             let px = ps.rcPaint.left;
@@ -746,6 +762,24 @@ unsafe extern "system" fn overlay_wnd_proc(
                     ReleaseCapture();
                     cell.borrow_mut().result_rect = None;
                     DestroyWindow(hwnd);
+                } else if vk == b'F' as u16 {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    {
+                        let mut state = cell.borrow_mut();
+                        let mon = monitor_rect_at_screen_pt(
+                            pt,
+                            state.screen.vx,
+                            state.screen.vy,
+                            state.screen.width,
+                            state.screen.height,
+                        );
+                        state.result_rect = Some(mon);
+                        state.anchor = None;
+                        state.dragging = false;
+                    }
+                    ReleaseCapture();
+                    DestroyWindow(hwnd);
                 } else if vk == VK_RETURN || vk == VK_SPACE {
                     let should_close = {
                         let mut state = cell.borrow_mut();
@@ -885,6 +919,78 @@ unsafe fn draw_badge(hdc: HDC, font: HFONT, r: LocalRect, text: &str, vw: i32, v
             // Maximized or full-height window: tuck neatly inside the top-left corner
             (r.top + 12).clamp(8, (vh - badge_h - 8).max(8))
         };
+
+        let bg_brush = CreateSolidBrush(rgb(20, 24, 31));
+        let border_pen = CreatePen(PS_SOLID, 1, rgb(70, 82, 98));
+        let old_brush = SelectObject(hdc, bg_brush as HGDIOBJ);
+        let old_pen = SelectObject(hdc, border_pen as HGDIOBJ);
+
+        RoundRect(hdc, bx, by, bx + badge_w, by + badge_h, 10, 10);
+
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, rgb(244, 247, 252));
+        TextOutW(hdc, bx + pad_x, by + pad_y, wide.as_ptr(), wide.len() as i32);
+
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
+        DeleteObject(border_pen as HGDIOBJ);
+        DeleteObject(bg_brush as HGDIOBJ);
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+    }
+}
+
+/// Resolve the physical-pixel `LocalRect` of the monitor containing screen-space `pt`.
+fn monitor_rect_at_screen_pt(pt: POINT, vx: i32, vy: i32, vw: i32, vh: i32) -> LocalRect {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let left = (mi.rcMonitor.left - vx).clamp(0, vw);
+                let top = (mi.rcMonitor.top - vy).clamp(0, vh);
+                let right = (mi.rcMonitor.right - vx).clamp(0, vw);
+                let bottom = (mi.rcMonitor.bottom - vy).clamp(0, vh);
+                if right - left >= MIN_CAPTURE_PX && bottom - top >= MIN_CAPTURE_PX {
+                    return LocalRect {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                }
+            }
+        }
+    }
+    LocalRect {
+        left: 0,
+        top: 0,
+        right: vw,
+        bottom: vh,
+    }
+}
+
+unsafe fn draw_centered_hint(hdc: HDC, font: HFONT, mon: LocalRect, text: &str) {
+    unsafe {
+        let old_font = if !font.is_null() {
+            SelectObject(hdc, font as HGDIOBJ)
+        } else {
+            std::ptr::null_mut()
+        };
+
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+
+        let pad_x = 12;
+        let pad_y = 6;
+        let badge_w = sz.cx + pad_x * 2;
+        let badge_h = sz.cy + pad_y * 2;
+
+        let bx = mon.left + ((mon.width() - badge_w) / 2).max(8);
+        let by = mon.top + 18;
 
         let bg_brush = CreateSolidBrush(rgb(20, 24, 31));
         let border_pen = CreatePen(PS_SOLID, 1, rgb(70, 82, 98));

@@ -1,6 +1,9 @@
 use crate::util::to_wide;
 use crate::webp_enc::{ImageData, Pixels};
-use std::path::Path;
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader};
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, HWND};
@@ -125,44 +128,197 @@ fn build_hdrop_payload(path: &Path) -> Vec<u8> {
 }
 
 /// Read an image currently on the Windows clipboard (`PNG`, `CF_DIBV5`, `CF_DIB`, or `CF_BITMAP`).
-pub fn read_image(owner: HWND) -> Result<Option<ImageData>, String> {
+/// When `allow_file_drop` is true (manual trigger), also accepts a single copied `.png`, `.jpg`/`.jpeg`,
+/// `.bmp`, or static `.gif` file from File Explorer (`CF_HDROP`).
+pub fn read_image(owner: HWND, allow_file_drop: bool) -> Result<Option<ImageData>, String> {
     let png_fmt = png_clipboard_format();
-    let _guard = open_clipboard_with_retry(owner)?;
+    let hdrop_bytes: Option<Vec<u8>>;
 
-    // 1. Prefer registered "PNG" format (preserves exact alpha & ICC-free fidelity from Snipping Tool / browsers)
-    if png_fmt != 0 {
-        if let Some(bytes) = read_global_bytes(png_fmt) {
-            if let Ok(img) = decode_png(&bytes) {
+    {
+        let _guard = open_clipboard_with_retry(owner)?;
+
+        // 1. Prefer registered "PNG" format (preserves exact alpha from Snipping Tool / browsers)
+        if png_fmt != 0 {
+            if let Some(bytes) = read_global_bytes(png_fmt) {
+                if let Ok(img) = decode_png(&bytes) {
+                    return Ok(Some(img));
+                }
+            }
+        }
+
+        // 2. CF_DIBV5 (preserves alpha masks when present)
+        if let Some(bytes) = read_global_bytes(CF_DIBV5) {
+            if let Ok(img) = decode_dib(&bytes) {
                 return Ok(Some(img));
             }
         }
-    }
 
-    // 2. CF_DIBV5 (preserves alpha masks when present)
-    if let Some(bytes) = read_global_bytes(CF_DIBV5) {
-        if let Ok(img) = decode_dib(&bytes) {
-            return Ok(Some(img));
-        }
-    }
-
-    // 3. CF_DIB
-    if let Some(bytes) = read_global_bytes(CF_DIB) {
-        if let Ok(img) = decode_dib(&bytes) {
-            return Ok(Some(img));
-        }
-    }
-
-    // 4. CF_BITMAP fallback via GDI GetDIBits (handles paletted / 16-bit / exotic formats)
-    unsafe {
-        let hbmp = GetClipboardData(CF_BITMAP) as HBITMAP;
-        if !hbmp.is_null() {
-            if let Some(img) = read_hbitmap(hbmp) {
+        // 3. CF_DIB
+        if let Some(bytes) = read_global_bytes(CF_DIB) {
+            if let Ok(img) = decode_dib(&bytes) {
                 return Ok(Some(img));
             }
+        }
+
+        // 4. CF_BITMAP fallback via GDI GetDIBits (handles paletted / 16-bit / exotic formats)
+        unsafe {
+            let hbmp = GetClipboardData(CF_BITMAP) as HBITMAP;
+            if !hbmp.is_null() {
+                if let Some(img) = read_hbitmap(hbmp) {
+                    return Ok(Some(img));
+                }
+            }
+        }
+
+        // 5. Capture raw CF_HDROP bytes (decoded from disk after CloseClipboard so clipboard isn't held during file I/O)
+        hdrop_bytes = if allow_file_drop {
+            read_global_bytes(CF_HDROP)
+        } else {
+            None
+        };
+    }
+
+    if let Some(raw) = hdrop_bytes {
+        let paths = parse_hdrop_paths(&raw);
+        let mut image_paths = Vec::new();
+        let mut has_webp = false;
+
+        for p in paths {
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            match ext.as_deref() {
+                Some("png" | "jpg" | "jpeg" | "gif" | "bmp") => image_paths.push(p),
+                Some("webp") => has_webp = true,
+                _ => {}
+            }
+        }
+
+        if image_paths.len() == 1 {
+            return decode_image_file(&image_paths[0]).map(Some);
+        } else if image_paths.len() > 1 {
+            return Err("Select a single image file to convert.".to_string());
+        } else if has_webp {
+            return Err("Clipboard already contains a WebP file.".to_string());
         }
     }
 
     Ok(None)
+}
+
+fn parse_hdrop_paths(data: &[u8]) -> Vec<PathBuf> {
+    if data.len() < 20 {
+        return Vec::new();
+    }
+    let p_files = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+    let f_wide = u32::from_le_bytes(data[16..20].try_into().unwrap()) != 0;
+    if p_files >= data.len() {
+        return Vec::new();
+    }
+    let tail = &data[p_files..];
+
+    let mut out = Vec::new();
+    if f_wide {
+        let mut units = Vec::with_capacity(tail.len() / 2);
+        for pair in tail.chunks_exact(2) {
+            units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        let mut start = 0;
+        while start < units.len() {
+            let end = units[start..]
+                .iter()
+                .position(|&c| c == 0)
+                .map(|rel| start + rel)
+                .unwrap_or(units.len());
+            if end == start {
+                break; // double-null terminator
+            }
+            let s = String::from_utf16_lossy(&units[start..end]);
+            out.push(PathBuf::from(s));
+            start = end + 1;
+        }
+    } else {
+        let mut start = 0;
+        while start < tail.len() {
+            let end = tail[start..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|rel| start + rel)
+                .unwrap_or(tail.len());
+            if end == start {
+                break;
+            }
+            let s = String::from_utf8_lossy(&tail[start..end]);
+            out.push(PathBuf::from(s.into_owned()));
+            start = end + 1;
+        }
+    }
+    out
+}
+
+fn decode_image_file(path: &Path) -> Result<ImageData, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+
+    // Special-case GIF so animated GIFs aren't silently flattened to a single frame
+    if ext.as_deref() == Some("gif") {
+        let file = File::open(path).map_err(|e| format!("Could not open GIF: {e}"))?;
+        let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))
+            .map_err(|e| format!("Invalid GIF: {e}"))?;
+        let mut frames = decoder.into_frames();
+        let first = frames
+            .next()
+            .ok_or_else(|| "GIF contains no frames".to_string())?
+            .map_err(|e| format!("Could not decode GIF frame: {e}"))?;
+        if frames.next().is_some() {
+            return Err(
+                "Skipped animated GIF (WebPShot only converts static images).".to_string(),
+            );
+        }
+        let buf = first.into_buffer();
+        let (w, h) = buf.dimensions();
+        let pixels = compact_rgba_if_opaque(buf.as_raw());
+        return Ok(ImageData {
+            width: w,
+            height: h,
+            pixels,
+        });
+    }
+
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("Could not open image file: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("Could not detect image format: {e}"))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Unsupported image file: {e}"))?;
+    let orientation = decoder.orientation().ok();
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Could not decode image file: {e}"))?;
+    if let Some(ori) = orientation {
+        dyn_img.apply_orientation(ori);
+    }
+
+    let w = dyn_img.width();
+    let h = dyn_img.height();
+    let pixels = if dyn_img.color().has_alpha() {
+        let rgba = dyn_img.into_rgba8();
+        compact_rgba_if_opaque(rgba.as_raw())
+    } else {
+        Pixels::Rgb(dyn_img.into_rgb8().into_raw())
+    };
+
+    Ok(ImageData {
+        width: w,
+        height: h,
+        pixels,
+    })
 }
 
 fn read_global_bytes(fmt: u32) -> Option<Vec<u8>> {
@@ -535,5 +691,72 @@ mod tests {
             }
             _ => panic!("expected RGBA preserving alpha=128"),
         }
+    }
+
+    #[test]
+    fn hdrop_round_trips_path() {
+        let p = Path::new(r"C:\Temp\photo test.jpg");
+        let payload = build_hdrop_payload(p);
+        let parsed = parse_hdrop_paths(&payload);
+        assert_eq!(parsed, vec![p.to_path_buf()]);
+    }
+
+    #[test]
+    fn decodes_jpeg_and_bmp_and_rejects_animated_gif() {
+        let dir = std::env::temp_dir().join("webpshot_unit_tests");
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. JPEG
+        let jpg_path = dir.join("sample.jpg");
+        let rgb_img = image::RgbImage::from_fn(8, 6, |x, y| {
+            image::Rgb([(x * 30) as u8, (y * 40) as u8, 180])
+        });
+        rgb_img.save(&jpg_path).expect("save jpg");
+        let decoded_jpg = decode_image_file(&jpg_path).expect("decode jpg");
+        assert_eq!((decoded_jpg.width, decoded_jpg.height), (8, 6));
+        assert!(matches!(decoded_jpg.pixels, Pixels::Rgb(_)));
+
+        // 2. BMP
+        let bmp_path = dir.join("sample.bmp");
+        rgb_img.save(&bmp_path).expect("save bmp");
+        let decoded_bmp = decode_image_file(&bmp_path).expect("decode bmp");
+        assert_eq!((decoded_bmp.width, decoded_bmp.height), (8, 6));
+
+        // 3. Static 1-frame GIF -> succeeds
+        let static_gif = dir.join("static.gif");
+        {
+            let f = File::create(&static_gif).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(f);
+            let frame = image::Frame::new(image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([255, 0, 0, 255]),
+            ));
+            enc.encode_frame(frame).unwrap();
+        }
+        let decoded_gif = decode_image_file(&static_gif).expect("decode static gif");
+        assert_eq!((decoded_gif.width, decoded_gif.height), (4, 4));
+
+        // 4. Animated 2-frame GIF -> cleanly skipped
+        let anim_gif = dir.join("anim.gif");
+        {
+            let f = File::create(&anim_gif).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(f);
+            let f1 = image::Frame::new(image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([255, 0, 0, 255]),
+            ));
+            let f2 = image::Frame::new(image::RgbaImage::from_pixel(
+                4,
+                4,
+                image::Rgba([0, 0, 255, 255]),
+            ));
+            enc.encode_frames([f1, f2]).unwrap();
+        }
+        let err = decode_image_file(&anim_gif).unwrap_err();
+        assert!(err.contains("animated GIF"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

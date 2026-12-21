@@ -1,10 +1,11 @@
 [package]
 name = "webpshot"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Fast Windows 11 tray utility for region/window screenshots and clipboard images saved as WebP"
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 libwebp-sys = "0.14.5"
 png = "0.18"
 serde = { version = "1.0", features = ["derive"] }

@@ -17,8 +17,9 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 use tray::{
-    IDM_AUTO_CONVERT, IDM_CAPTURE, IDM_CONVERT_CLIP, IDM_EDIT_CONFIG, IDM_OPEN_TEMP, IDM_QUIT,
-    IDM_RELOAD_CONFIG, IDM_STARTUP, NIN_KEYSELECT, NIN_SELECT, TrayHandle, TrayOwner, WM_APP_TRAY,
+    IDM_AUTO_CONVERT, IDM_CAPTURE, IDM_CAPTURE_DELAYED, IDM_CONVERT_CLIP, IDM_EDIT_CONFIG,
+    IDM_OPEN_TEMP, IDM_QUIT, IDM_RELOAD_CONFIG, IDM_STARTUP, NIN_KEYSELECT, NIN_SELECT, TrayHandle,
+    TrayOwner, WM_APP_TRAY,
 };
 use util::{open_path, prune_staging_dir, staging_dir, to_wide, trim_working_set, unique_webp_path};
 use webp_enc::{EncodedWebp, ImageData};
@@ -43,6 +44,8 @@ const MUTEX_NAME: &str = "Local\\WebPShotSingleton";
 const WM_APP_ENCODE_DONE: u32 = WM_APP + 2;
 const TIMER_AUTO_CLIP: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
+const TIMER_DELAYED_CAPTURE: usize = 3;
+const DELAYED_CAPTURE_MS: u32 = 5000;
 const MAX_TRAY_RETRIES: u32 = 30;
 const STAGING_KEEP_COUNT: usize = 20;
 
@@ -205,10 +208,15 @@ fn spawn_encode(cell: &RefCell<AppState>, img: ImageData, source: EncodeSource) 
 }
 
 fn run_capture(cell: &RefCell<AppState>) {
-    {
-        if cell.borrow().capturing {
+    let hwnd = {
+        let state = cell.borrow();
+        if state.capturing {
             return;
         }
+        state.hwnd
+    };
+    unsafe {
+        let _ = KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
     }
     reload_config(cell, false);
 
@@ -251,7 +259,8 @@ fn convert_clipboard(cell: &RefCell<AppState>, source: EncodeSource) {
     };
 
     // No borrow held while OpenClipboard / GetClipboardData runs
-    match clipboard::read_image(hwnd) {
+    let allow_file_drop = matches!(source, EncodeSource::ClipboardManual);
+    match clipboard::read_image(hwnd, allow_file_drop) {
         Ok(Some(img)) => spawn_encode(cell, img, source),
         Ok(None) => {
             if matches!(source, EncodeSource::ClipboardManual) {
@@ -340,6 +349,19 @@ fn finish_encode(cell: &RefCell<AppState>, job: EncodeJobResult) {
 fn handle_menu_command(cell: &RefCell<AppState>, cmd: u32) {
     match cmd {
         IDM_CAPTURE => run_capture(cell),
+        IDM_CAPTURE_DELAYED => {
+            let hwnd = {
+                let state = cell.borrow();
+                if state.capturing {
+                    return;
+                }
+                state.hwnd
+            };
+            unsafe {
+                SetTimer(hwnd, TIMER_DELAYED_CAPTURE, DELAYED_CAPTURE_MS, None);
+            }
+            maybe_notify(cell, "Capturing in 5 seconds...");
+        }
         IDM_CONVERT_CLIP => convert_clipboard(cell, EncodeSource::ClipboardManual),
         IDM_AUTO_CONVERT => {
             let (tray, cfg) = {
@@ -616,6 +638,9 @@ unsafe extern "system" fn owner_wnd_proc(
                     if should_convert {
                         convert_clipboard(cell, EncodeSource::ClipboardAuto);
                     }
+                } else if wparam == TIMER_DELAYED_CAPTURE {
+                    KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
+                    run_capture(cell);
                 } else if wparam == TIMER_TRAY_RETRY {
                     let (tray, cfg, give_up) = {
                         let mut state = cell.borrow_mut();

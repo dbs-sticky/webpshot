@@ -20,6 +20,7 @@ pub const NIN_SELECT: u32 = 0x0400;
 pub const NIN_KEYSELECT: u32 = 0x0401;
 
 pub const IDM_CAPTURE: u32 = 1001;
+pub const IDM_CAPTURE_DELAYED: u32 = 1011;
 pub const IDM_CONVERT_CLIP: u32 = 1002;
 pub const IDM_AUTO_CONVERT: u32 = 1005;
 pub const IDM_STARTUP: u32 = 1006;
@@ -194,6 +195,7 @@ pub fn show_context_menu(hwnd: HWND, cfg: &Config, startup_on: bool) -> u32 {
         let clip_label = menu_with_hotkey("Convert clipboard image", &cfg.clipboard_hotkey);
 
         append_str(hmenu, MF_STRING, IDM_CAPTURE, &cap_label);
+        append_str(hmenu, MF_STRING, IDM_CAPTURE_DELAYED, "Capture in 5s");
         append_str(hmenu, MF_STRING, IDM_CONVERT_CLIP, &clip_label);
         let _ = SetMenuDefaultItem(hmenu, IDM_CAPTURE, 0);
 
