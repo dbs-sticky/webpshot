@@ -1,5 +1,7 @@
 # WebPShot
 
+Created to solve a very specific pain point I was experiencing on Windows. I keep my journal and notes in Markdown (Logseq, Tine, Obsidian, etc.) and frequently paste screenshots, but the Windows Snipping Tool — and most alternatives — don't support .webp well (if at all). I wanted a lightweight Windows utility that lets me grab a quick snip and paste it straight in as .webp. There's also a keyboard shortcut (plus an optional auto-convert toggle) to convert an image already on the clipboard — or a copied PNG/JPG/BMP/static GIF file — into .webp.
+
 A tiny, native Windows 11 system-tray utility (written in Rust + Win32 with statically linked `libwebp`) for capturing screen regions or windows — or converting images already on your clipboard — directly into compact `.webp` files ready to paste anywhere.
 
 ## Download
