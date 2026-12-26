@@ -21,24 +21,28 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tray::{
     IDM_AUTO_CONVERT, IDM_CAPTURE, IDM_CAPTURE_DELAYED, IDM_CONVERT_CLIP, IDM_EDIT_CONFIG,
-    IDM_OPEN_TEMP, IDM_QUIT, IDM_RELOAD_CONFIG, IDM_STARTUP, NIN_KEYSELECT, NIN_SELECT, TrayHandle,
-    TrayOwner, TrayRetryState, TrayTimerDirective, WM_APP_TRAY,
+    IDM_OPEN_TEMP, IDM_QUIT, IDM_RELOAD_CONFIG, IDM_STARTUP, NIN_KEYSELECT, NIN_SELECT,
+    TRAY_FAST_ATTEMPTS, TRAY_MAX_ATTEMPTS, TrayHandle, TrayOwner, TrayRetryState,
+    TrayTimerDirective, WM_APP_TRAY,
 };
 use util::{open_path, staging_dir, to_wide};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, SYSTEMTIME,
+    WPARAM,
 };
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Recovery::RegisterApplicationRestart;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, WM_APP,
-    WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
+    GetMessageW, GetWindowLongPtrW, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, WM_APP, WM_CANCELMODE,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY,
+    WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use worker::{
     FreshnessGate, JobId, JobInput, JobOutcome, JobRequest, JobSource, JobWorker, ReadyToPublish,
@@ -46,7 +50,9 @@ use worker::{
 
 const OWNER_CLASS: &str = "WebPShotOwnerWindow";
 const MUTEX_NAME: &str = "Local\\WebPShotSingleton";
+const RESTART_ARG: &str = "--restarted";
 const WM_APP_JOB_READY: u32 = WM_APP + 2;
+const WM_APP_WAKE: u32 = WM_APP + 3;
 
 const TIMER_AUTO_CLIP: usize = 1;
 const TIMER_TRAY_RETRY: usize = 2;
@@ -57,7 +63,6 @@ const TIMER_CLIP_WRITE_RETRY: usize = 5;
 const DELAYED_CAPTURE_MS: u32 = 5000;
 const CLIP_RETRY_INTERVAL_MS: u32 = 35;
 const CLIP_RETRY_BUDGET: Duration = Duration::from_millis(700);
-const MAX_TRAY_RETRIES: u32 = 30;
 const STAGING_KEEP_COUNT: usize = 20;
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
@@ -68,6 +73,7 @@ struct PendingClipboardRead {
     min_stage: u8,
     expected_seq: Option<u32>,
     fallback_job: Option<(JobId, u64)>,
+    fallback_error: Option<String>,
     deadline: Instant,
 }
 
@@ -86,6 +92,8 @@ struct AppState {
     tray_handle: TrayHandle,
     tray_retry: TrayRetryState,
     capturing: bool,
+    menu_open: bool,
+    deferred_capture: bool,
     clip_listener_active: bool,
     last_self_clip_seq: u32,
     last_seen_clip_seq: u32,
@@ -227,10 +235,7 @@ fn reload_config(cell: &RefCell<AppState>, force: bool) {
             config: mut new_cfg,
             mtime,
         } => {
-            let (old_auto, old_cfg) = {
-                let state = cell.borrow();
-                (state.cfg.auto_convert_clipboard, state.cfg.clone())
-            };
+            let old_auto = cell.borrow().cfg.auto_convert_clipboard;
 
             let hk_res =
                 apply_hotkeys_from_specs(cell, &new_cfg.hotkey, &new_cfg.clipboard_hotkey, true);
@@ -264,8 +269,6 @@ fn reload_config(cell: &RefCell<AppState>, force: bool) {
 
             if force && hk_res.is_ok() && listener_res.is_ok() {
                 tray.notify(APP_NAME, "Settings reloaded.", false);
-            } else if force && old_cfg == display_cfg && hk_res.is_err() {
-                // Already notified hotkey error above; avoid false success toast
             }
         }
     }
@@ -343,13 +346,26 @@ fn submit_job(
 }
 
 fn run_capture(cell: &RefCell<AppState>) {
-    let hwnd = {
-        let state = cell.borrow();
+    let (hwnd, defer_until_menu_closes) = {
+        let mut state = cell.borrow_mut();
         if state.capturing {
             return;
         }
-        state.hwnd
+        if state.menu_open {
+            // Avoid stacking the capture modal loop on top of an open TrackPopupMenuEx (which
+            // would also capture the menu into the screenshot); dismiss the menu and run right after.
+            state.deferred_capture = true;
+            (state.hwnd, true)
+        } else {
+            (state.hwnd, false)
+        }
     };
+    if defer_until_menu_closes {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+        }
+        return;
+    }
     unsafe {
         let _ = KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
     }
@@ -394,6 +410,7 @@ fn start_clipboard_read(
     min_stage: u8,
     expected_seq: Option<u32>,
     fallback_job: Option<(JobId, u64)>,
+    fallback_error: Option<String>,
 ) {
     if cell.borrow().capturing {
         return;
@@ -408,6 +425,7 @@ fn start_clipboard_read(
         min_stage,
         expected_seq,
         fallback_job,
+        fallback_error,
         deadline: Instant::now() + CLIP_RETRY_BUDGET,
     };
     attempt_clipboard_read(cell, pending);
@@ -468,11 +486,20 @@ fn attempt_clipboard_read(cell: &RefCell<AppState>, pending: PendingClipboardRea
         }
         ClipboardReadTry::Empty => {
             cancel_pending_read(cell);
-            if matches!(pending.source, JobSource::ClipboardManual)
-                && pending.fallback_job.is_none()
-            {
-                maybe_notify(cell, "No image on clipboard to convert.");
+            if matches!(pending.source, JobSource::ClipboardManual) {
+                if let Some(err) = pending.fallback_error {
+                    tray.notify(
+                        APP_NAME,
+                        &format!("Clipboard image could not be decoded: {err}"),
+                        false,
+                    );
+                } else if pending.fallback_job.is_none() {
+                    maybe_notify(cell, "No image on clipboard to convert.");
+                }
             }
+        }
+        ClipboardReadTry::Stale => {
+            cancel_pending_read(cell);
         }
         ClipboardReadTry::Error(e) => {
             cancel_pending_read(cell);
@@ -503,6 +530,7 @@ fn handle_completed_job(cell: &RefCell<AppState>) {
             auto_gen,
             expected_seq,
             next_stage,
+            prior_error,
         } => {
             let fresh = {
                 let state = cell.borrow();
@@ -521,6 +549,7 @@ fn handle_completed_job(cell: &RefCell<AppState>) {
                     next_stage,
                     Some(expected_seq),
                     Some((id, auto_gen)),
+                    Some(prior_error),
                 );
             }
         }
@@ -657,13 +686,14 @@ fn attempt_clipboard_write(cell: &RefCell<AppState>, mut pending: PendingClipboa
 }
 
 fn toggle_auto_convert(cell: &RefCell<AppState>) {
-    let (tray, old_cfg, target) = {
+    // Capture the user's intended toggle state before refreshing from disk so concurrent edits
+    // to other fields (e.g. quality/hotkeys) made while the menu was open are preserved.
+    let target = !cell.borrow().cfg.auto_convert_clipboard;
+    reload_config(cell, false);
+
+    let (tray, old_cfg) = {
         let state = cell.borrow();
-        (
-            state.tray_handle,
-            state.cfg.clone(),
-            !state.cfg.auto_convert_clipboard,
-        )
+        (state.tray_handle, state.cfg.clone())
     };
 
     let mut new_cfg = old_cfg.clone();
@@ -737,13 +767,25 @@ fn handle_menu_command(cell: &RefCell<AppState>, cmd: u32) {
             }
             maybe_notify(cell, "Capturing in 5 seconds...");
         }
-        IDM_CONVERT_CLIP => start_clipboard_read(cell, JobSource::ClipboardManual, 0, None, None),
+        IDM_CONVERT_CLIP => {
+            start_clipboard_read(cell, JobSource::ClipboardManual, 0, None, None, None)
+        }
         IDM_AUTO_CONVERT => toggle_auto_convert(cell),
         IDM_STARTUP => {
             let tray = cell.borrow().tray_handle;
             let target = !startup::is_enabled();
-            if let Err(e) = startup::set_enabled(target) {
-                tray.notify(APP_NAME, &format!("Startup toggle failed: {e}"), false);
+            match startup::set_enabled(target) {
+                Ok(()) => {
+                    let msg = if target {
+                        "Start with Windows enabled."
+                    } else {
+                        "Start with Windows disabled."
+                    };
+                    maybe_notify(cell, msg);
+                }
+                Err(e) => {
+                    tray.notify(APP_NAME, &format!("Startup toggle failed: {e}"), false);
+                }
             }
         }
         IDM_OPEN_TEMP => {
@@ -797,30 +839,94 @@ fn kill_all_timers(hwnd: HWND) {
     }
 }
 
+fn apply_tray_timer_directive(hwnd: HWND, directive: TrayTimerDirective) {
+    // SAFETY: Runs on the owner window's UI thread with a valid timer ID.
+    unsafe {
+        match directive {
+            TrayTimerDirective::Schedule(interval_ms) => {
+                SetTimer(hwnd, TIMER_TRAY_RETRY, interval_ms, None);
+            }
+            TrayTimerDirective::Stop => {
+                let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
+            }
+            TrayTimerDirective::KeepRunning => {}
+        }
+    }
+}
+
+fn log_diagnostic(level: &str, msg: &str) {
+    let log_path = Config::config_dir().join("crash.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut st = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: Writes local timestamp into stack-owned SYSTEMTIME.
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(
+            f,
+            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02} v{}] {level}: {msg}",
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond,
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
+}
+
 fn install_panic_logger() {
     std::panic::set_hook(Box::new(|info| {
-        let log_path = Config::config_dir().join("crash.log");
-        if let Some(parent) = log_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
-            let _ = writeln!(f, "PANIC: {info}");
-        }
+        log_diagnostic("PANIC", &info.to_string());
     }));
 }
 
 fn main() {
     install_panic_logger();
 
+    let is_restarted = std::env::args().any(|a| a == RESTART_ARG);
+
     // Enforce single instance
     let mutex_name = to_wide(MUTEX_NAME);
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
     if mutex.is_null() {
+        log_diagnostic("ERROR", "CreateMutexW failed at startup");
         return;
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // If launched manually while already running, wake the existing instance so it re-attaches
+        // its tray icon (if lost) and notifies the user. Skip when Windows Restart Manager launched us.
+        if !is_restarted {
+            let class_name = to_wide(OWNER_CLASS);
+            let existing = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
+            if !existing.is_null() {
+                unsafe {
+                    let _ = PostMessageW(existing, WM_APP_WAKE, 0, 0);
+                }
+            }
+        }
         unsafe { CloseHandle(mutex) };
         return;
+    }
+
+    // Register with Windows Restart Manager so Windows automatically restarts WebPShot after
+    // Windows Update / installer restarts or unexpected recovery events.
+    let restart_arg = to_wide(RESTART_ARG);
+    unsafe {
+        let _ = RegisterApplicationRestart(restart_arg.as_ptr(), 0);
     }
 
     tray::enable_dark_mode_menus();
@@ -866,6 +972,12 @@ fn main() {
         )
     };
     if hwnd.is_null() {
+        log_diagnostic(
+            "ERROR",
+            &format!("CreateWindowExW failed (last_error={})", unsafe {
+                GetLastError()
+            }),
+        );
         unsafe { CloseHandle(mutex) };
         return;
     }
@@ -905,6 +1017,8 @@ fn main() {
         tray_handle,
         tray_retry: TrayRetryState::default(),
         capturing: false,
+        menu_open: false,
+        deferred_capture: false,
         clip_listener_active: false,
         last_self_clip_seq: 0,
         last_seen_clip_seq: clipboard::sequence_number(),
@@ -920,18 +1034,13 @@ fn main() {
 
     let cell = unsafe { &*state_ptr };
 
-    // Add tray icon; if Explorer isn't ready yet right after boot, retry every 1s via timer
+    // Add tray icon; if Explorer isn't ready yet right after boot, retry with tiered backoff
     let added = tray_handle.add(&cfg);
-    if cell
+    let directive = cell
         .borrow_mut()
         .tray_retry
-        .on_initial_or_taskbar_created(added)
-        == TrayTimerDirective::Start
-    {
-        unsafe {
-            SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
-        }
-    }
+        .on_initial_or_taskbar_created(added);
+    apply_tray_timer_directive(hwnd, directive);
 
     if let Some(err) = initial_cfg_error {
         tray_handle.notify(
@@ -958,7 +1067,20 @@ fn main() {
 
     // Pure event-driven Win32 loop: 0% CPU and 0 wakeups while idle
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+    loop {
+        let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if r == 0 {
+            break;
+        }
+        if r < 0 {
+            log_diagnostic(
+                "ERROR",
+                &format!("GetMessageW returned {r} (last_error={})", unsafe {
+                    GetLastError()
+                }),
+            );
+            break;
+        }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -1006,19 +1128,11 @@ unsafe extern "system" fn owner_wnd_proc(
                 (state.tray_handle, state.display_config())
             };
             let added = tray.add(&cfg);
-            match cell
+            let directive = cell
                 .borrow_mut()
                 .tray_retry
-                .on_initial_or_taskbar_created(added)
-            {
-                TrayTimerDirective::Stop => {
-                    let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
-                }
-                TrayTimerDirective::Start => {
-                    SetTimer(hwnd, TIMER_TRAY_RETRY, 1000, None);
-                }
-                TrayTimerDirective::KeepRunning => {}
-            }
+                .on_initial_or_taskbar_created(added);
+            apply_tray_timer_directive(hwnd, directive);
             return 0;
         }
 
@@ -1027,7 +1141,7 @@ unsafe extern "system" fn owner_wnd_proc(
                 match wparam as i32 {
                     HOTKEY_ID_CAPTURE => run_capture(cell),
                     HOTKEY_ID_CLIPBOARD => {
-                        start_clipboard_read(cell, JobSource::ClipboardManual, 0, None, None)
+                        start_clipboard_read(cell, JobSource::ClipboardManual, 0, None, None, None)
                     }
                     _ => {}
                 }
@@ -1036,19 +1150,73 @@ unsafe extern "system" fn owner_wnd_proc(
             WM_APP_TRAY => {
                 let event = (lparam & 0xFFFF) as u32;
                 match event {
-                    NIN_SELECT | NIN_KEYSELECT => run_capture(cell),
+                    NIN_SELECT | NIN_KEYSELECT => {
+                        let busy = {
+                            let state = cell.borrow();
+                            state.capturing || state.menu_open
+                        };
+                        if !busy {
+                            run_capture(cell);
+                        }
+                    }
                     WM_CONTEXTMENU => {
+                        let busy = {
+                            let state = cell.borrow();
+                            state.capturing || state.menu_open
+                        };
+                        if busy {
+                            return 0;
+                        }
                         reload_config(cell, false);
                         let (cfg_snap, startup_on) = {
-                            let state = cell.borrow();
+                            let mut state = cell.borrow_mut();
+                            state.menu_open = true;
+                            state.deferred_capture = false;
                             (state.display_config(), startup::is_enabled())
                         };
                         let cmd = tray::show_context_menu(hwnd, &cfg_snap, startup_on);
+                        let run_deferred = {
+                            let mut state = cell.borrow_mut();
+                            state.menu_open = false;
+                            let deferred = state.deferred_capture;
+                            state.deferred_capture = false;
+                            cmd == 0 && deferred
+                        };
                         if cmd != 0 {
                             handle_menu_command(cell, cmd);
+                        } else if run_deferred {
+                            run_capture(cell);
                         }
                     }
                     _ => {}
+                }
+                0
+            }
+            WM_APP_WAKE => {
+                // Second manual launch while already running: self-heal any missing tray icon
+                // and let the user know WebPShot is active.
+                let (tray, cfg) = {
+                    let state = cell.borrow();
+                    (state.tray_handle, state.display_config())
+                };
+                let added = tray.add(&cfg);
+                let directive = cell
+                    .borrow_mut()
+                    .tray_retry
+                    .on_initial_or_taskbar_created(added);
+                apply_tray_timer_directive(hwnd, directive);
+                if added {
+                    tray.notify(
+                        APP_NAME,
+                        "WebPShot is already running in the system tray.",
+                        false,
+                    );
+                }
+                0
+            }
+            WM_SETTINGCHANGE => {
+                if lparam != 0 && wide_ptr_eq(lparam as *const u16, "ImmersiveColorSet") {
+                    tray::flush_menu_themes();
                 }
                 0
             }
@@ -1087,7 +1255,14 @@ unsafe extern "system" fn owner_wnd_proc(
                                 && clipboard::sequence_number() != state.last_self_clip_seq
                         };
                         if should_convert {
-                            start_clipboard_read(cell, JobSource::ClipboardAuto, 0, None, None);
+                            start_clipboard_read(
+                                cell,
+                                JobSource::ClipboardAuto,
+                                0,
+                                None,
+                                None,
+                                None,
+                            );
                         }
                     }
                     TIMER_DELAYED_CAPTURE => {
@@ -1114,14 +1289,12 @@ unsafe extern "system" fn owner_wnd_proc(
                             (state.tray_handle, state.display_config())
                         };
                         let added = tray.add(&cfg);
-                        if cell
-                            .borrow_mut()
-                            .tray_retry
-                            .on_retry_tick(added, MAX_TRAY_RETRIES)
-                            == TrayTimerDirective::Stop
-                        {
-                            KillTimer(hwnd, TIMER_TRAY_RETRY);
-                        }
+                        let directive = cell.borrow_mut().tray_retry.on_retry_tick(
+                            added,
+                            TRAY_FAST_ATTEMPTS,
+                            TRAY_MAX_ATTEMPTS,
+                        );
+                        apply_tray_timer_directive(hwnd, directive);
                     }
                     _ => {}
                 }
@@ -1129,6 +1302,28 @@ unsafe extern "system" fn owner_wnd_proc(
             }
             WM_APP_JOB_READY => {
                 handle_completed_job(cell);
+                0
+            }
+            WM_QUERYENDSESSION => 1,
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    // Windows may terminate the process immediately after WM_ENDSESSION returns;
+                    // shut down worker and remove tray icon synchronously here.
+                    kill_all_timers(hwnd);
+                    let tray = {
+                        let mut state = cell.borrow_mut();
+                        state.pending_read = None;
+                        state.pending_write = None;
+                        state.worker.shutdown();
+                        state.tray_handle
+                    };
+                    tray.remove();
+                    PostQuitMessage(0);
+                }
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
@@ -1139,4 +1334,20 @@ unsafe extern "system" fn owner_wnd_proc(
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
+}
+
+unsafe fn wide_ptr_eq(ptr: *const u16, expected: &str) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    let mut i = 0usize;
+    for unit in expected.encode_utf16() {
+        // SAFETY: Caller passes a null-terminated UTF-16 string pointer from Windows.
+        if unsafe { *ptr.add(i) } != unit {
+            return false;
+        }
+        i += 1;
+    }
+    // SAFETY: Checks terminating NUL right after matching prefix.
+    unsafe { *ptr.add(i) == 0 }
 }

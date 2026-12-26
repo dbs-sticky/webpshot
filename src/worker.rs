@@ -1,5 +1,5 @@
 use crate::clipboard::{
-    DecodeClipboardOutcome, RawClipboardPayload, build_hdrop_payload, decode_snapshot_payload,
+    self, DecodeClipboardOutcome, RawClipboardPayload, build_hdrop_payload, decode_snapshot_payload,
 };
 use crate::util::{prune_staging_dir, unique_webp_path};
 use crate::webp_enc::{ImageData, encode_best_webp};
@@ -150,6 +150,7 @@ pub enum JobOutcome {
         auto_gen: u64,
         expected_seq: u32,
         next_stage: u8,
+        prior_error: String,
     },
     Empty {
         id: JobId,
@@ -163,6 +164,27 @@ pub enum JobOutcome {
         auto_gen: u64,
         message: String,
     },
+}
+
+impl JobOutcome {
+    fn is_auto(&self) -> bool {
+        matches!(
+            self,
+            JobOutcome::Ready(ReadyToPublish {
+                source: JobSource::ClipboardAuto,
+                ..
+            }) | JobOutcome::NeedsClipboardFallback {
+                source: JobSource::ClipboardAuto,
+                ..
+            } | JobOutcome::Empty {
+                source: JobSource::ClipboardAuto,
+                ..
+            } | JobOutcome::Error {
+                source: JobSource::ClipboardAuto,
+                ..
+            }
+        )
+    }
 }
 
 struct QueueInner {
@@ -279,9 +301,7 @@ impl JobWorker {
         {
             guard.pending = None;
         }
-        if let Some(JobOutcome::Ready(ref ready)) = guard.completed
-            && ready.source == JobSource::ClipboardAuto
-        {
+        if guard.completed.as_ref().is_some_and(JobOutcome::is_auto) {
             guard.completed = None;
         }
     }
@@ -333,7 +353,13 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
         keep_count,
     } = req;
 
-    if !gate.is_job_eligible(id, source, auto_gen) {
+    if !gate.is_fresh(
+        id,
+        source,
+        auto_gen,
+        expected_seq,
+        clipboard::sequence_number(),
+    ) {
         return JobOutcome::Stale;
     }
 
@@ -349,13 +375,17 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
                         auto_gen,
                     };
                 }
-                DecodeClipboardOutcome::NeedsFallback { next_stage } => {
+                DecodeClipboardOutcome::NeedsFallback {
+                    next_stage,
+                    prior_error,
+                } => {
                     return JobOutcome::NeedsClipboardFallback {
                         id,
                         source,
                         auto_gen,
                         expected_seq,
                         next_stage,
+                        prior_error,
                     };
                 }
                 DecodeClipboardOutcome::Error(message) => {
@@ -370,7 +400,14 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
         }
     };
 
-    if !gate.is_job_eligible(id, source, auto_gen) {
+    // Abort before expensive WebP encoding if a newer job arrived or the user copied something else.
+    if !gate.is_fresh(
+        id,
+        source,
+        auto_gen,
+        expected_seq,
+        clipboard::sequence_number(),
+    ) {
         return JobOutcome::Stale;
     }
 
@@ -388,7 +425,13 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
     // Release decoded pixels immediately before staging I/O
     drop(img);
 
-    if !gate.is_job_eligible(id, source, auto_gen) {
+    if !gate.is_fresh(
+        id,
+        source,
+        auto_gen,
+        expected_seq,
+        clipboard::sequence_number(),
+    ) {
         return JobOutcome::Stale;
     }
 
@@ -706,5 +749,44 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_pending_auto_jobs_clears_all_auto_outcome_variants() {
+        let gate = Arc::new(FreshnessGate::new());
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let d2 = Arc::clone(&done);
+        let dir = std::env::temp_dir();
+
+        let mut worker = JobWorker::spawn_with_processor(
+            Arc::clone(&gate),
+            move || {
+                let (l, cv) = &*d2;
+                *l.lock().unwrap() = true;
+                cv.notify_all();
+            },
+            |req, _| JobOutcome::NeedsClipboardFallback {
+                id: req.id,
+                source: req.source,
+                auto_gen: req.auto_gen,
+                expected_seq: req.expected_seq,
+                next_stage: 1,
+                prior_error: "bad png".to_string(),
+            },
+        );
+
+        let req = make_req(&gate, JobSource::ClipboardAuto, 7, &dir);
+        assert!(worker.submit(req));
+        {
+            let (l, cv) = &*done;
+            let mut g = l.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+
+        worker.drop_pending_auto_jobs();
+        assert!(worker.take_completed().is_none());
+        worker.shutdown();
     }
 }

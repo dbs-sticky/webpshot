@@ -83,6 +83,14 @@ pub fn parse_hotkey(spec: &str) -> Result<Option<ParsedHotkey>, String> {
     let mut mods = MOD_NOREPEAT;
     let mut vk: Option<u32> = None;
 
+    let mut set_vk = |code: u32| -> Result<(), String> {
+        if vk.is_some() {
+            return Err(format!("Hotkey '{spec}' specifies more than one main key"));
+        }
+        vk = Some(code);
+        Ok(())
+    };
+
     for raw_part in cleaned.split('+') {
         let part = raw_part.trim().to_ascii_lowercase();
         if part.is_empty() {
@@ -93,25 +101,25 @@ pub fn parse_hotkey(spec: &str) -> Result<Option<ParsedHotkey>, String> {
             "ctrl" | "control" => mods |= MOD_CONTROL,
             "shift" => mods |= MOD_SHIFT,
             "win" | "super" | "meta" => mods |= MOD_WIN,
-            "printscreen" | "prtsc" | "prtscn" | "snapshot" => vk = Some(VK_SNAPSHOT as u32),
-            "space" => vk = Some(VK_SPACE as u32),
-            "ins" | "insert" => vk = Some(VK_INSERT as u32),
-            "del" | "delete" => vk = Some(VK_DELETE as u32),
-            "home" => vk = Some(VK_HOME as u32),
-            "end" => vk = Some(VK_END as u32),
-            "pageup" | "pgup" => vk = Some(VK_PRIOR as u32),
-            "pagedown" | "pgdn" => vk = Some(VK_NEXT as u32),
-            "pause" => vk = Some(VK_PAUSE as u32),
+            "printscreen" | "prtsc" | "prtscn" | "snapshot" => set_vk(VK_SNAPSHOT as u32)?,
+            "space" => set_vk(VK_SPACE as u32)?,
+            "ins" | "insert" => set_vk(VK_INSERT as u32)?,
+            "del" | "delete" => set_vk(VK_DELETE as u32)?,
+            "home" => set_vk(VK_HOME as u32)?,
+            "end" => set_vk(VK_END as u32)?,
+            "pageup" | "pgup" => set_vk(VK_PRIOR as u32)?,
+            "pagedown" | "pgdn" => set_vk(VK_NEXT as u32)?,
+            "pause" => set_vk(VK_PAUSE as u32)?,
             other => {
                 if other.len() == 1 && other.as_bytes()[0].is_ascii_alphanumeric() {
-                    vk = Some(other.as_bytes()[0].to_ascii_uppercase() as u32);
+                    set_vk(other.as_bytes()[0].to_ascii_uppercase() as u32)?;
                     continue;
                 }
                 if let Some(num) = other.strip_prefix('f')
                     && let Ok(n) = num.parse::<u32>()
                     && (1..=24).contains(&n)
                 {
-                    vk = Some(VK_F1 as u32 + (n - 1));
+                    set_vk(VK_F1 as u32 + (n - 1))?;
                     continue;
                 }
                 return Err(format!("Unknown key '{other}' in hotkey '{spec}'"));
@@ -354,6 +362,7 @@ mod tests {
 
         assert!(parse_hotkey("").unwrap().is_none());
         assert!(parse_hotkey("ctrl+alt").is_err());
+        assert!(parse_hotkey("ctrl+alt+w+x").is_err());
     }
 
     #[test]

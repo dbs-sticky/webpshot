@@ -1,6 +1,7 @@
 use crate::config::{APP_NAME, Config};
 use crate::hotkey::format_hotkey_display;
 use crate::util::{copy_to_wide_buf, to_wide};
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, POINT};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Shell::{
@@ -34,6 +35,8 @@ const ICON_ID_NORMAL: usize = 1;
 const ICON_ID_AUTO: usize = 2;
 const TRAY_UID: u32 = 1;
 
+static FLUSH_MENU_THEMES: OnceLock<Option<unsafe extern "system" fn()>> = OnceLock::new();
+
 /// Opt into Windows 10/11 dark-mode context menus when the system uses dark theme.
 pub fn enable_dark_mode_menus() {
     let dll = to_wide("uxtheme.dll");
@@ -49,8 +52,20 @@ pub fn enable_dark_mode_menus() {
             let _ = set_preferred(1);
         }
         // Ordinal 136: FlushMenuThemes()
-        if let Some(proc) = GetProcAddress(hmod, 136usize as *const u8) {
-            let flush: unsafe extern "system" fn() = std::mem::transmute(proc);
+        let flush_fn = GetProcAddress(hmod, 136usize as *const u8)
+            .map(|proc| std::mem::transmute::<_, unsafe extern "system" fn()>(proc));
+        let _ = FLUSH_MENU_THEMES.set(flush_fn);
+        if let Some(flush) = flush_fn {
+            flush();
+        }
+    }
+}
+
+/// Refresh dark/light popup menu theming after a live Windows theme switch (`WM_SETTINGCHANGE`).
+pub fn flush_menu_themes() {
+    if let Some(Some(flush)) = FLUSH_MENU_THEMES.get() {
+        // SAFETY: Valid `uxtheme.dll` FlushMenuThemes function pointer cached at startup.
+        unsafe {
             flush();
         }
     }
@@ -303,7 +318,14 @@ fn tooltip_text(cfg: &Config) -> String {
     }
 }
 
+pub const TRAY_RETRY_FAST_MS: u32 = 1_000;
+pub const TRAY_RETRY_SLOW_MS: u32 = 5_000;
+pub const TRAY_FAST_ATTEMPTS: u32 = 30;
+pub const TRAY_MAX_ATTEMPTS: u32 = 78; // 30s at 1s + 240s at 5s = 4.5 minutes total
+
 /// Pure retry-state tracker for tray icon registration at boot and on `TaskbarCreated` (R12).
+/// Retries rapidly at 1s intervals for the first 30s, then backs off to 5s intervals up to ~4.5 min
+/// so delayed Explorer startup (Windows Update, lock screen sign-in) still recovers cleanly.
 #[derive(Debug, Default)]
 pub struct TrayRetryState {
     attempts: u32,
@@ -312,7 +334,7 @@ pub struct TrayRetryState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayTimerDirective {
-    Start,
+    Schedule(u32),
     Stop,
     KeepRunning,
 }
@@ -325,15 +347,22 @@ impl TrayRetryState {
             TrayTimerDirective::Stop
         } else {
             self.timer_running = true;
-            TrayTimerDirective::Start
+            TrayTimerDirective::Schedule(TRAY_RETRY_FAST_MS)
         }
     }
 
-    pub fn on_retry_tick(&mut self, add_succeeded: bool, max_retries: u32) -> TrayTimerDirective {
+    pub fn on_retry_tick(
+        &mut self,
+        add_succeeded: bool,
+        fast_retries: u32,
+        max_retries: u32,
+    ) -> TrayTimerDirective {
         self.attempts += 1;
         if add_succeeded || self.attempts >= max_retries {
             self.timer_running = false;
             TrayTimerDirective::Stop
+        } else if self.attempts == fast_retries {
+            TrayTimerDirective::Schedule(TRAY_RETRY_SLOW_MS)
         } else {
             TrayTimerDirective::KeepRunning
         }
@@ -345,44 +374,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn r12_taskbar_created_resets_retries_across_multiple_explorer_restarts() {
+    fn r12_taskbar_created_resets_retries_and_backs_off_across_explorer_restarts() {
         let mut retry = TrayRetryState::default();
 
-        // Boot #1: Explorer delayed for 2 ticks, then succeeds on tick 3
+        // Boot #1: Explorer delayed for 2 fast ticks, switches to slow backoff, then succeeds
         assert_eq!(
             retry.on_initial_or_taskbar_created(false),
-            TrayTimerDirective::Start
+            TrayTimerDirective::Schedule(TRAY_RETRY_FAST_MS)
         );
         assert_eq!(
-            retry.on_retry_tick(false, 3),
+            retry.on_retry_tick(false, 2, 5),
             TrayTimerDirective::KeepRunning
         );
         assert_eq!(
-            retry.on_retry_tick(false, 3),
+            retry.on_retry_tick(false, 2, 5),
+            TrayTimerDirective::Schedule(TRAY_RETRY_SLOW_MS)
+        );
+        assert_eq!(
+            retry.on_retry_tick(false, 2, 5),
             TrayTimerDirective::KeepRunning
         );
-        assert_eq!(retry.on_retry_tick(true, 3), TrayTimerDirective::Stop);
+        assert_eq!(retry.on_retry_tick(true, 2, 5), TrayTimerDirective::Stop);
 
-        // Explorer restart #2 (TaskbarCreated): counter must reset so bounded retries work again
+        // Explorer restart #2 (TaskbarCreated): counter must reset back to fast interval
         assert_eq!(
             retry.on_initial_or_taskbar_created(false),
-            TrayTimerDirective::Start
+            TrayTimerDirective::Schedule(TRAY_RETRY_FAST_MS)
         );
         assert_eq!(
-            retry.on_retry_tick(false, 3),
+            retry.on_retry_tick(false, 2, 4),
             TrayTimerDirective::KeepRunning
         );
-        assert_eq!(retry.on_retry_tick(true, 3), TrayTimerDirective::Stop);
+        assert_eq!(retry.on_retry_tick(true, 2, 4), TrayTimerDirective::Stop);
 
         // Exhaustion stops timer cleanly
         assert_eq!(
             retry.on_initial_or_taskbar_created(false),
-            TrayTimerDirective::Start
+            TrayTimerDirective::Schedule(TRAY_RETRY_FAST_MS)
         );
         assert_eq!(
-            retry.on_retry_tick(false, 2),
-            TrayTimerDirective::KeepRunning
+            retry.on_retry_tick(false, 1, 2),
+            TrayTimerDirective::Schedule(TRAY_RETRY_SLOW_MS)
         );
-        assert_eq!(retry.on_retry_tick(false, 2), TrayTimerDirective::Stop);
+        assert_eq!(retry.on_retry_tick(false, 1, 2), TrayTimerDirective::Stop);
     }
 }

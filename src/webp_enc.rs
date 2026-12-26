@@ -143,7 +143,7 @@ pub fn encode_best_webp(
         let lossless = encode_single(img, true, 75.0, effort);
         let lossy = lossy_handle
             .join()
-            .map_err(|_| "Lossy encoder thread panicked".to_string())?;
+            .unwrap_or_else(|_| Err("Lossy encoder thread panicked".to_string()));
         select_best_encode(lossless, lossy)
     })
 }
@@ -232,12 +232,22 @@ unsafe extern "C" fn vec_writer(
     data_size: usize,
     picture: *const webp::WebPPicture,
 ) -> c_int {
-    if data.is_null() || picture.is_null() {
+    if picture.is_null() {
+        return 0;
+    }
+    if data_size == 0 {
+        return 1;
+    }
+    if data.is_null() {
         return 0;
     }
     // SAFETY: `custom_ptr` points to the live `Vec<u8>` owned by `encode_single` on this stack.
+    // `try_reserve` ensures OOM fails `WebPEncode` cleanly rather than aborting across C FFI.
     unsafe {
         let out = &mut *((*picture).custom_ptr as *mut Vec<u8>);
+        if out.try_reserve(data_size).is_err() {
+            return 0;
+        }
         out.extend_from_slice(std::slice::from_raw_parts(data, data_size));
     }
     1

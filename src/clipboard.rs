@@ -49,6 +49,8 @@ pub struct ClipboardSnapshot {
 pub enum ClipboardReadTry {
     Busy,
     Empty,
+    /// Clipboard sequence changed before reading a fallback stage; caller should drop silently.
+    Stale,
     Ready(ClipboardSnapshot),
     Error(String),
 }
@@ -68,6 +70,7 @@ pub enum DecodeClipboardOutcome {
     /// Preferred format failed to decode, but a lower-priority format existed on the same copy.
     NeedsFallback {
         next_stage: u8,
+        prior_error: String,
     },
     Error(String),
 }
@@ -144,6 +147,49 @@ pub fn build_hdrop_payload(path: &Path) -> Vec<u8> {
     buf
 }
 
+struct GlobalMemGuard(*mut std::ffi::c_void);
+
+impl GlobalMemGuard {
+    fn alloc_bytes(payload: &[u8]) -> Result<Self, String> {
+        // SAFETY: Allocates moveable global memory, copies `payload`, and frees on any failure.
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, payload.len());
+            if hmem.is_null() {
+                return Err("GlobalAlloc failed".to_string());
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return Err("GlobalLock failed".to_string());
+            }
+            if !payload.is_empty() {
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+            }
+            GlobalUnlock(hmem);
+            Ok(Self(hmem))
+        }
+    }
+
+    fn raw(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    fn disarm(&mut self) {
+        self.0 = std::ptr::null_mut();
+    }
+}
+
+impl Drop for GlobalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Still owned by us (never transferred to SetClipboardData).
+            unsafe {
+                GlobalFree(self.0);
+            }
+        }
+    }
+}
+
 /// Non-blocking single attempt to publish prebuilt `CF_HDROP` + `Preferred DropEffect` payloads
 /// if and only if the job is still fresh and the clipboard sequence still equals `expected_seq`.
 pub fn try_publish_hdrop_if_fresh(
@@ -159,35 +205,40 @@ pub fn try_publish_hdrop_if_fresh(
         return PublishTry::Busy;
     };
 
-    // Recheck freshness *inside* the clipboard lock immediately before EmptyClipboard
+    // Recheck freshness *inside* the clipboard lock immediately before allocating/emptying
     if !is_still_current() || sequence_number() != expected_seq {
         return PublishTry::Stale;
     }
 
-    let items: &[(u32, &[u8])] = &[(CF_HDROP, hdrop_payload), (drop_fmt, &drop_effect)];
+    // Pre-allocate HGLOBAL buffers BEFORE EmptyClipboard so OOM never wipes the user's clipboard
+    let mut hdrop_mem = match GlobalMemGuard::alloc_bytes(hdrop_payload) {
+        Ok(mem) => mem,
+        Err(e) => return PublishTry::Error(e),
+    };
+    let mut effect_mem = if drop_fmt != 0 {
+        GlobalMemGuard::alloc_bytes(&drop_effect).ok()
+    } else {
+        None
+    };
 
-    // SAFETY: Clipboard is currently open and owned by `owner`. Each GlobalAlloc handle is either
-    // transferred to Windows via SetClipboardData or freed on error.
+    // SAFETY: Clipboard is currently open and owned by `owner`. Ownership of each HGLOBAL is
+    // transferred to Windows iff `SetClipboardData` returns non-null; otherwise `GlobalMemGuard` frees it.
     unsafe {
         if EmptyClipboard() == 0 {
             return PublishTry::Error("EmptyClipboard failed".to_string());
         }
-        for &(fmt, payload) in items {
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, payload.len());
-            if hmem.is_null() {
-                return PublishTry::Error("GlobalAlloc failed".to_string());
-            }
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                GlobalFree(hmem);
-                return PublishTry::Error("GlobalLock failed".to_string());
-            }
-            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
-            GlobalUnlock(hmem);
-            if SetClipboardData(fmt, hmem).is_null() {
-                GlobalFree(hmem);
-                return PublishTry::Error("SetClipboardData failed".to_string());
-            }
+        if SetClipboardData(CF_HDROP, hdrop_mem.raw()).is_null() {
+            return PublishTry::Error("SetClipboardData(CF_HDROP) failed".to_string());
+        }
+        hdrop_mem.disarm();
+
+        // Preferred DropEffect is best-effort once CF_HDROP is already published so a secondary
+        // failure can never cause `StagedFile` to delete the newly-published file.
+        if drop_fmt != 0
+            && let Some(ref mut em) = effect_mem
+            && !SetClipboardData(drop_fmt, em.raw()).is_null()
+        {
+            em.disarm();
         }
     }
 
@@ -217,7 +268,7 @@ pub fn try_snapshot_clipboard(
     if let Some(req_seq) = expected_seq
         && sequence_number() != req_seq
     {
-        return ClipboardReadTry::Empty;
+        return ClipboardReadTry::Stale;
     }
 
     // SAFETY: Clipboard is open for this scope; availability queries do not retain pointers.
@@ -343,12 +394,10 @@ pub fn decode_snapshot_payload(payload: RawClipboardPayload, stage: u8) -> Decod
             has_fallback,
         } => match decode_png(&bytes) {
             Ok(img) => DecodeClipboardOutcome::Image(img),
-            Err(e) if has_fallback => {
-                let _ = e;
-                DecodeClipboardOutcome::NeedsFallback {
-                    next_stage: stage + 1,
-                }
-            }
+            Err(e) if has_fallback => DecodeClipboardOutcome::NeedsFallback {
+                next_stage: stage + 1,
+                prior_error: e,
+            },
             Err(e) => DecodeClipboardOutcome::Error(e),
         },
         RawClipboardPayload::DibV5 {
@@ -360,12 +409,10 @@ pub fn decode_snapshot_payload(payload: RawClipboardPayload, stage: u8) -> Decod
             has_fallback,
         } => match decode_dib(&bytes) {
             Ok(img) => DecodeClipboardOutcome::Image(img),
-            Err(e) if has_fallback => {
-                let _ = e;
-                DecodeClipboardOutcome::NeedsFallback {
-                    next_stage: stage + 1,
-                }
-            }
+            Err(e) if has_fallback => DecodeClipboardOutcome::NeedsFallback {
+                next_stage: stage + 1,
+                prior_error: e,
+            },
             Err(e) => DecodeClipboardOutcome::Error(e),
         },
         RawClipboardPayload::Bitmap(img) => DecodeClipboardOutcome::Image(img),
@@ -719,6 +766,11 @@ pub fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
             pixel_offset = pixel_offset
                 .checked_add(12)
                 .ok_or_else(|| "DIB BITFIELDS offset overflow".to_string())?;
+        } else if bi_size == 52 {
+            // BITMAPV2INFOHEADER: R/G/B masks without alpha mask
+            r_mask = u32::from_le_bytes(data[40..44].try_into().unwrap());
+            g_mask = u32::from_le_bytes(data[44..48].try_into().unwrap());
+            b_mask = u32::from_le_bytes(data[48..52].try_into().unwrap());
         } else if bi_size >= 56 {
             r_mask = u32::from_le_bytes(data[40..44].try_into().unwrap());
             g_mask = u32::from_le_bytes(data[44..48].try_into().unwrap());
@@ -742,11 +794,17 @@ pub fn decode_dib(data: &[u8]) -> Result<ImageData, String> {
         }
     }
 
-    // Handle BITMAPV5HEADER embedded ICC profile placed immediately after header
+    // Handle BITMAPV5HEADER embedded/linked ICC profile placed immediately after header
     if bi_size >= 124 {
+        const PROFILE_LINKED: u32 = 0x4C49_4E4B; // 'LINK'
+        const PROFILE_EMBEDDED: u32 = 0x4D42_4544; // 'MBED'
+        let cs_type = u32::from_le_bytes(data[56..60].try_into().unwrap());
         let profile_data = u32::from_le_bytes(data[112..116].try_into().unwrap()) as usize;
         let profile_size = u32::from_le_bytes(data[116..120].try_into().unwrap()) as usize;
-        if profile_data == bi_size && profile_size > 0 {
+        if (cs_type == PROFILE_EMBEDDED || cs_type == PROFILE_LINKED)
+            && profile_data == bi_size
+            && profile_size > 0
+        {
             let next = pixel_offset
                 .checked_add(profile_size)
                 .ok_or_else(|| "DIB ICC profile offset overflow".to_string())?;
@@ -1135,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_malformed_png_requests_dib_fallback() {
+    fn r2_malformed_png_requests_dib_fallback_with_error_context() {
         let outcome = decode_snapshot_payload(
             RawClipboardPayload::Png {
                 bytes: b"not a real png".to_vec(),
@@ -1143,10 +1201,57 @@ mod tests {
             },
             0,
         );
-        assert!(matches!(
-            outcome,
-            DecodeClipboardOutcome::NeedsFallback { next_stage: 1 }
-        ));
+        match outcome {
+            DecodeClipboardOutcome::NeedsFallback {
+                next_stage,
+                prior_error,
+            } => {
+                assert_eq!(next_stage, 1);
+                assert!(!prior_error.is_empty());
+            }
+            other => panic!("expected NeedsFallback, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_v2_bitfields_and_respects_v5_profile_cs_type() {
+        // BITMAPV2INFOHEADER (52 bytes) with BI_BITFIELDS
+        let mut v2 = vec![0u8; 52 + 4];
+        v2[0..4].copy_from_slice(&52u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&1i32.to_le_bytes());
+        v2[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        v2[12..14].copy_from_slice(&1u16.to_le_bytes());
+        v2[14..16].copy_from_slice(&32u16.to_le_bytes());
+        v2[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        v2[40..44].copy_from_slice(&0x00FF0000u32.to_le_bytes());
+        v2[44..48].copy_from_slice(&0x0000FF00u32.to_le_bytes());
+        v2[48..52].copy_from_slice(&0x000000FFu32.to_le_bytes());
+        v2[52..56].copy_from_slice(&0x00112233u32.to_le_bytes());
+        let img = decode_dib(&v2).expect("decode BITMAPV2INFOHEADER");
+        assert!(matches!(img.pixels, Pixels::Rgb(ref p) if p == &[0x11, 0x22, 0x33]));
+
+        // BITMAPV5HEADER with LCS_sRGB should ignore garbage bV5ProfileData/Size
+        let mut srgb = make_dibv5_32(1, -1, BI_RGB, 0, &[0x00445566]);
+        srgb[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes()); // LCS_sRGB
+        srgb[112..116].copy_from_slice(&124u32.to_le_bytes());
+        srgb[116..120].copy_from_slice(&4u32.to_le_bytes());
+        let img_srgb = decode_dib(&srgb).expect("LCS_sRGB ignores profile offset");
+        assert!(matches!(img_srgb.pixels, Pixels::Rgb(ref p) if p == &[0x44, 0x55, 0x66]));
+
+        // BITMAPV5HEADER with PROFILE_EMBEDDED skips profile bytes immediately after header
+        let mut mbed = vec![0u8; 124 + 8 + 4];
+        mbed[0..4].copy_from_slice(&124u32.to_le_bytes());
+        mbed[4..8].copy_from_slice(&1i32.to_le_bytes());
+        mbed[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        mbed[12..14].copy_from_slice(&1u16.to_le_bytes());
+        mbed[14..16].copy_from_slice(&32u16.to_le_bytes());
+        mbed[16..20].copy_from_slice(&BI_RGB.to_le_bytes());
+        mbed[56..60].copy_from_slice(&0x4D42_4544u32.to_le_bytes()); // PROFILE_EMBEDDED
+        mbed[112..116].copy_from_slice(&124u32.to_le_bytes());
+        mbed[116..120].copy_from_slice(&8u32.to_le_bytes());
+        mbed[132..136].copy_from_slice(&0x00778899u32.to_le_bytes());
+        let img_mbed = decode_dib(&mbed).expect("PROFILE_EMBEDDED skips ICC bytes");
+        assert!(matches!(img_mbed.pixels, Pixels::Rgb(ref p) if p == &[0x77, 0x88, 0x99]));
     }
 
     #[test]

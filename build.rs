@@ -3,9 +3,11 @@ use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::PathBuf;
 
-const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn render_manifest(ver_dot: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.1.1.0" processorArchitecture="*" name="WebPShot" type="win32"/>
+  <assemblyIdentity version="{ver_dot}" processorArchitecture="*" name="WebPShot" type="win32"/>
   <description>WebPShot - Screen capture and clipboard to WebP</description>
   <dependency>
     <dependentAssembly>
@@ -20,11 +22,13 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
   </application>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
     </application>
   </compatibility>
 </assembly>
-"#;
+"#
+    )
+}
 
 /// Signed distance to an axis-aligned rounded box centered at (cx, cy) with half-size (hx, hy) and corner radius r.
 fn sd_rounded_box(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -190,6 +194,13 @@ fn write_ico(path: &PathBuf, auto_badge: bool) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+
+    let major = env::var("CARGO_PKG_VERSION_MAJOR").expect("CARGO_PKG_VERSION_MAJOR");
+    let minor = env::var("CARGO_PKG_VERSION_MINOR").expect("CARGO_PKG_VERSION_MINOR");
+    let patch = env::var("CARGO_PKG_VERSION_PATCH").expect("CARGO_PKG_VERSION_PATCH");
+    let ver_dot = format!("{major}.{minor}.{patch}.0");
+    let ver_comma = format!("{major},{minor},{patch},0");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let app_ico = out_dir.join("app.ico");
@@ -199,7 +210,7 @@ fn main() {
 
     write_ico(&app_ico, false);
     write_ico(&app_auto_ico, true);
-    fs::write(&manifest, MANIFEST).expect("write manifest");
+    fs::write(&manifest, render_manifest(&ver_dot)).expect("write manifest");
 
     let rc = format!(
         r#"1 ICON "{app_ico}"
@@ -207,8 +218,8 @@ fn main() {
 1 24 "{manifest}"
 
 1 VERSIONINFO
-FILEVERSION 1,1,1,0
-PRODUCTVERSION 1,1,1,0
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -221,11 +232,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "WebPShot"
             VALUE "FileDescription", "WebPShot - Screen capture and clipboard to WebP"
-            VALUE "FileVersion", "1.1.1.0"
+            VALUE "FileVersion", "{ver_dot}"
             VALUE "InternalName", "webpshot"
             VALUE "OriginalFilename", "webpshot.exe"
             VALUE "ProductName", "WebPShot"
-            VALUE "ProductVersion", "1.1.1.0"
+            VALUE "ProductVersion", "{ver_dot}"
         END
     END
     BLOCK "VarFileInfo"

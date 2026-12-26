@@ -9,12 +9,13 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CAPTUREBLT, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, FF_SWISS, FillRect, GdiFlush, GetDC, GetMonitorInfoW,
-    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RoundRect,
-    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    CLIP_DEFAULT_PRECIS, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+    CreateFontW, CreatePen, CreateRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FF_SWISS, FillRect, GdiFlush, GetDC,
+    GetMonitorInfoW, GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, HRGN, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, RGN_OR, ReleaseDC, RoundRect, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -25,12 +26,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
     GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IDC_CROSS, IsIconic, IsWindowVisible, LoadCursorW, MSG,
-    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_SHOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetWindowThreadProcessId, IDC_CROSS, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MSG,
+    PostQuitMessage, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_SHOW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::core::BOOL;
 
@@ -727,17 +728,27 @@ impl OverlayState {
             let cur_mon = monitor_rect_at_screen_pt(cur_pt, self.screen.vx, self.screen.vy, w, h);
 
             // Decide which regions to compose in the backbuffer
+            let is_external_partial =
+                !self.needs_full_repaint && self.pending_dirty.is_empty() && paint_clip != full;
+            let hint_mon = if is_external_partial {
+                self.last_hint_mon.unwrap_or(cur_mon)
+            } else {
+                cur_mon
+            };
+
             let regions: Vec<LocalRect> =
                 if self.needs_full_repaint || self.pending_dirty.is_empty() || paint_clip == full {
                     self.needs_full_repaint = false;
                     self.pending_dirty.clear();
-                    self.last_visual_rect = active;
-                    self.last_badge_rect = self.current_badge_rect(cur_mon);
-                    self.last_hint_mon = if active.is_none() {
-                        Some(cur_mon)
-                    } else {
-                        None
-                    };
+                    if !is_external_partial {
+                        self.last_visual_rect = active;
+                        self.last_badge_rect = self.current_badge_rect(hint_mon);
+                        self.last_hint_mon = if active.is_none() {
+                            Some(hint_mon)
+                        } else {
+                            None
+                        };
+                    }
                     vec![paint_clip]
                 } else {
                     let mut clipped = Vec::with_capacity(self.pending_dirty.len());
@@ -766,7 +777,12 @@ impl OverlayState {
                 );
             }
 
-            // 2. Draw border & badge/hint onto backbuffer
+            // 2. Draw border & badge/hint clipped strictly to the freshly restored dirty regions
+            //    so partial/external WM_PAINT never overdraws ClearType text onto uncleaned pixels.
+            let clip_rgn = build_clip_region(&regions);
+            if !clip_rgn.is_null() {
+                SelectClipRgn(back, clip_rgn);
+            }
             if let Some((r, is_window_hover)) = active {
                 let accent = if is_window_hover {
                     rgb(56, 189, 248)
@@ -778,7 +794,11 @@ impl OverlayState {
                 let label = format_selection_label(r, is_window_hover);
                 draw_badge(back, self.badge_font, r, &label, w, h);
             } else {
-                draw_centered_hint(back, self.badge_font, cur_mon, HINT_TEXT);
+                draw_centered_hint(back, self.badge_font, hint_mon, HINT_TEXT);
+            }
+            if !clip_rgn.is_null() {
+                SelectClipRgn(back, std::ptr::null_mut());
+                DeleteObject(clip_rgn as HGDIOBJ);
             }
 
             // 3. Copy only the composed dirty regions to the window DC
@@ -815,17 +835,8 @@ impl Drop for OverlayState {
 /// Freeze all monitors, show smooth dimmed overlay with window-hover snapping, region drag, and `F`
 /// full-monitor capture, returning the cropped RGB `ImageData` plus clipboard sequence at confirm.
 pub fn select_region(hinstance: HINSTANCE) -> Result<Option<CaptureSelection>, String> {
-    let (vx, vy, vw, vh) = unsafe {
-        (
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        )
-    };
-
-    let windows = enumerate_visible_windows(vx, vy, vw, vh);
     let screen = CapturedScreen::grab_all_monitors()?;
+    let windows = enumerate_visible_windows(screen.vx, screen.vy, screen.width, screen.height);
 
     register_overlay_class(hinstance);
 
@@ -894,15 +905,46 @@ pub fn select_region(hinstance: HINSTANCE) -> Result<Option<CaptureSelection>, S
 
     // Modal overlay message loop until user confirms or cancels
     let mut msg: MSG = unsafe { std::mem::zeroed() };
+    let mut quit_code: Option<i32> = None;
     while !state.borrow().done {
         let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-        if r <= 0 {
+        if r == 0 {
+            quit_code = Some(msg.wParam as i32);
+            break;
+        }
+        if r < 0 {
             break;
         }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+
+    // Guarantee overlay hwnd is torn down and GWLP_USERDATA is cleared BEFORE `state` drops,
+    // even if the loop exited early via WM_QUIT or GetMessageW failure.
+    if !state.borrow().done {
+        {
+            let mut st = state.borrow_mut();
+            st.result_rect = None;
+            st.confirm_clip_seq = None;
+        }
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd);
+            }
+            if IsWindow(hwnd) != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+        }
+    }
+
+    if let Some(code) = quit_code {
+        // Re-post WM_QUIT so the outer application loop terminates cleanly.
+        unsafe {
+            PostQuitMessage(code);
+        }
+        return Ok(None);
     }
 
     // Overlay is already destroyed before cropping so the screen unfreezes immediately
@@ -1123,19 +1165,70 @@ unsafe extern "system" fn overlay_wnd_proc(
                 0
             }
             WM_CAPTURECHANGED => {
-                let mut state = cell.borrow_mut();
-                if state.anchor.is_some() && !state.done {
-                    state.anchor = None;
-                    state.dragging = false;
+                let mut cur_pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut cur_pt);
+
+                let dirty_rects = {
+                    let mut state = cell.borrow_mut();
+                    if state.anchor.is_some() && !state.done {
+                        let was_dragging = state.dragging;
+                        state.anchor = None;
+                        state.dragging = false;
+                        state.drag_rect = None;
+                        if was_dragging {
+                            let (lx, ly) = state
+                                .clamp_pt(cur_pt.x - state.screen.vx, cur_pt.y - state.screen.vy);
+                            state.hovered = state.hit_test_window(lx, ly);
+                            let cur_mon = monitor_rect_at_screen_pt(
+                                cur_pt,
+                                state.screen.vx,
+                                state.screen.vy,
+                                state.screen.width,
+                                state.screen.height,
+                            );
+                            state.queue_transition_dirty(cur_mon)
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                };
+                for dr in dirty_rects {
+                    let r = dr.to_win_rect();
+                    InvalidateRect(hwnd, &r, 0);
                 }
                 0
             }
             WM_DESTROY => {
                 cell.borrow_mut().done = true;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+unsafe fn build_clip_region(regions: &[LocalRect]) -> HRGN {
+    let mut iter = regions.iter().filter(|r| !r.is_empty());
+    let Some(&first) = iter.next() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: Creates GDI regions from valid clamped coordinates; temp regions are always deleted.
+    unsafe {
+        let union = CreateRectRgn(first.left, first.top, first.right, first.bottom);
+        if union.is_null() {
+            return std::ptr::null_mut();
+        }
+        for &r in iter {
+            let part = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+            if !part.is_null() {
+                CombineRgn(union, union, part, RGN_OR);
+                DeleteObject(part as HGDIOBJ);
+            }
+        }
+        union
     }
 }
 

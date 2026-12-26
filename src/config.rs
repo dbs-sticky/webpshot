@@ -203,7 +203,21 @@ notification_sound = {sound}
 }
 
 fn escape_toml_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -358,5 +372,16 @@ mod tests {
         assert!(cfg.save_to(&dir_as_file).is_err());
         assert!(cfg.save_to_preserving_invalid(&dir_as_file).is_err());
         cleanup_parent(&dir_as_file);
+    }
+
+    #[test]
+    fn escapes_control_characters_in_rendered_toml() {
+        let cfg = Config {
+            hotkey: "ctrl+alt+w\nwith\t\"quotes\"\\slash".to_string(),
+            ..Config::default()
+        };
+        let rendered = cfg.render_toml();
+        let parsed: Config = toml::from_str(&rendered).expect("escaped toml must remain valid");
+        assert_eq!(parsed.hotkey, cfg.hotkey);
     }
 }
