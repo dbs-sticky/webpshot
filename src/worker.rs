@@ -125,6 +125,7 @@ pub struct JobRequest {
     pub input: JobInput,
     pub lossy_quality: u8,
     pub webp_effort: u8,
+    pub preview: bool,
     pub staging_dir: PathBuf,
     pub keep_count: usize,
 }
@@ -144,6 +145,13 @@ pub struct ReadyToPublish {
 #[derive(Debug)]
 pub enum JobOutcome {
     Ready(ReadyToPublish),
+    ReadyForPreview {
+        id: JobId,
+        source: JobSource,
+        auto_gen: u64,
+        expected_seq: u32,
+        image: ImageData,
+    },
     NeedsClipboardFallback {
         id: JobId,
         source: JobSource,
@@ -173,7 +181,10 @@ impl JobOutcome {
             JobOutcome::Ready(ReadyToPublish {
                 source: JobSource::ClipboardAuto,
                 ..
-            }) | JobOutcome::NeedsClipboardFallback {
+            }) | JobOutcome::ReadyForPreview {
+                source: JobSource::ClipboardAuto,
+                ..
+            } | JobOutcome::NeedsClipboardFallback {
                 source: JobSource::ClipboardAuto,
                 ..
             } | JobOutcome::Empty {
@@ -340,6 +351,27 @@ impl Drop for JobWorker {
     }
 }
 
+/// Stage encoded WebP bytes into `staging_dir`, prune older files, and build the `CF_HDROP` payload.
+pub fn stage_encoded_webp(
+    bytes: &[u8],
+    staging_dir: &Path,
+    keep_count: usize,
+) -> Result<(StagedFile, Vec<u8>), String> {
+    if let Err(e) = fs::create_dir_all(staging_dir) {
+        return Err(format!("Could not create temp staging folder: {e}"));
+    }
+
+    let path = unique_webp_path(staging_dir);
+    if let Err(e) = fs::write(&path, bytes) {
+        return Err(format!("Could not save temp WebP: {e}"));
+    }
+
+    let staged_file = StagedFile::new(path);
+    prune_staging_dir(staging_dir, keep_count, Some(staged_file.path()));
+    let hdrop_payload = build_hdrop_payload(staged_file.path());
+    Ok((staged_file, hdrop_payload))
+}
+
 fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
     let JobRequest {
         id,
@@ -349,6 +381,7 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
         input,
         lossy_quality,
         webp_effort,
+        preview,
         staging_dir,
         keep_count,
     } = req;
@@ -400,7 +433,7 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
         }
     };
 
-    // Abort before expensive WebP encoding if a newer job arrived or the user copied something else.
+    // Abort before expensive WebP encoding (or preview handoff) if superseded or clipboard changed.
     if !gate.is_fresh(
         id,
         source,
@@ -409,6 +442,16 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
         clipboard::sequence_number(),
     ) {
         return JobOutcome::Stale;
+    }
+
+    if preview {
+        return JobOutcome::ReadyForPreview {
+            id,
+            source,
+            auto_gen,
+            expected_seq,
+            image: img,
+        };
     }
 
     let encoded = match encode_best_webp(&img, lossy_quality, webp_effort) {
@@ -435,34 +478,23 @@ fn process_job_default(req: JobRequest, gate: &FreshnessGate) -> JobOutcome {
         return JobOutcome::Stale;
     }
 
-    if let Err(e) = fs::create_dir_all(&staging_dir) {
-        return JobOutcome::Error {
-            id,
-            source,
-            auto_gen,
-            message: format!("Could not create temp staging folder: {e}"),
-        };
-    }
-
-    let path = unique_webp_path(&staging_dir);
-    if let Err(e) = fs::write(&path, &encoded.bytes) {
-        return JobOutcome::Error {
-            id,
-            source,
-            auto_gen,
-            message: format!("Could not save temp WebP: {e}"),
-        };
-    }
-
-    let staged_file = StagedFile::new(path);
-    prune_staging_dir(&staging_dir, keep_count, Some(staged_file.path()));
+    let (staged_file, hdrop_payload) = match stage_encoded_webp(&encoded.bytes, &staging_dir, keep_count) {
+        Ok(pair) => pair,
+        Err(message) => {
+            return JobOutcome::Error {
+                id,
+                source,
+                auto_gen,
+                message,
+            };
+        }
+    };
 
     if !gate.is_job_eligible(id, source, auto_gen) {
         // `staged_file` drops here and deletes the unpublished file
         return JobOutcome::Stale;
     }
 
-    let hdrop_payload = build_hdrop_payload(staged_file.path());
     let byte_len = encoded.bytes.len();
     let used_lossless = encoded.used_lossless;
 
@@ -507,9 +539,33 @@ mod tests {
             input: JobInput::Image(dummy_img()),
             lossy_quality: 90,
             webp_effort: 1,
+            preview: false,
             staging_dir: dir.to_path_buf(),
             keep_count: 20,
         }
+    }
+
+    #[test]
+    fn preview_job_returns_ready_for_preview_without_staging() {
+        let dir = std::env::temp_dir().join(format!("webpshot_preview_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let gate = FreshnessGate::new();
+        let mut req = make_req(
+            &gate,
+            JobSource::ClipboardManual,
+            clipboard::sequence_number(),
+            &dir,
+        );
+        req.preview = true;
+        let out = process_job_default(req, &gate);
+        assert!(matches!(out, JobOutcome::ReadyForPreview { .. }));
+        assert!(
+            fs::read_dir(&dir).unwrap().next().is_none(),
+            "preview job must not write any temp files"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -148,6 +148,177 @@ pub fn encode_best_webp(
     })
 }
 
+/// Encode lossy WebP at the given quality (1..=100) and effort (0..=6).
+pub fn encode_lossy_webp(
+    img: &ImageData,
+    lossy_quality: u8,
+    effort: u8,
+) -> Result<Vec<u8>, String> {
+    validate_image_data(img)?;
+    encode_single(
+        img,
+        false,
+        lossy_quality.clamp(1, 100) as f32,
+        effort.clamp(0, 6) as c_int,
+    )
+}
+
+/// Encode lossless WebP at the given effort (0..=6).
+pub fn encode_lossless_webp(img: &ImageData, effort: u8) -> Result<Vec<u8>, String> {
+    validate_image_data(img)?;
+    // For lossless WebP, `quality` controls LZ77/Huffman search effort (0..=100).
+    // Map effort 0..=6 onto a fast-to-thorough lossless search quality so preview is snappy
+    // while final high-effort encode (effort 6) squeezes maximum lossless savings.
+    let ll_quality = match effort.clamp(0, 6) {
+        0 => 0.0,
+        1 => 25.0,
+        2 => 45.0,
+        3 => 60.0,
+        4 => 75.0,
+        5 => 90.0,
+        _ => 100.0,
+    };
+    encode_single(img, true, ll_quality, effort.clamp(0, 6) as c_int)
+}
+
+/// Decode a WebP bitstream into tightly packed 32-bit BGRA pixels (native Windows GDI DIB layout).
+pub fn decode_webp_bgra(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.is_empty() {
+        return Err("Empty WebP buffer".to_string());
+    }
+    let mut w: c_int = 0;
+    let mut h: c_int = 0;
+    // SAFETY: `bytes` is a valid slice; `w` and `h` are valid out-pointers.
+    let ok = unsafe { webp::WebPGetInfo(bytes.as_ptr(), bytes.len(), &mut w, &mut h) };
+    if ok == 0 || w <= 0 || h <= 0 {
+        return Err("Invalid WebP header".to_string());
+    }
+    let width = w as u32;
+    let height = h as u32;
+    let total_bytes = validate_image_dimensions(width, height, 4)?;
+    let stride = c_int::try_from((width as usize) * 4)
+        .map_err(|_| "Decoded BGRA stride exceeds c_int".to_string())?;
+
+    let mut out = vec![0u8; total_bytes];
+    // SAFETY: `out` has exact length `height * stride` validated above.
+    let ptr = unsafe {
+        webp::WebPDecodeBGRAInto(
+            bytes.as_ptr(),
+            bytes.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            stride,
+        )
+    };
+    if ptr.is_null() {
+        return Err("WebPDecodeBGRAInto failed".to_string());
+    }
+    Ok((width, height, out))
+}
+
+/// Compute target dimensions for a percentage scale (e.g. 100, 75, 50, 25).
+pub fn scaled_dimensions(width: u32, height: u32, scale_percent: u8) -> (u32, u32) {
+    let pct = scale_percent.clamp(1, 100) as u64;
+    if pct >= 100 {
+        return (width, height);
+    }
+    let new_w = ((width as u64 * pct + 50) / 100).max(1) as u32;
+    let new_h = ((height as u64 * pct + 50) / 100).max(1) as u32;
+    (new_w, new_h)
+}
+
+/// Resize an `ImageData` by percentage using high-quality Lanczos3 downscaling.
+pub fn resize_image(img: &ImageData, scale_percent: u8) -> Result<ImageData, String> {
+    validate_image_data(img)?;
+    let (new_w, new_h) = scaled_dimensions(img.width, img.height, scale_percent);
+    if new_w == img.width && new_h == img.height {
+        return Ok(img.clone());
+    }
+    validate_image_dimensions(new_w, new_h, img.pixels.bytes_per_pixel())?;
+
+    match &img.pixels {
+        Pixels::Rgb(buf) => {
+            let src = image::RgbImage::from_raw(img.width, img.height, buf.clone())
+                .ok_or_else(|| "Invalid RGB buffer dimensions for resize".to_string())?;
+            let resized =
+                image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::Lanczos3);
+            Ok(ImageData {
+                width: new_w,
+                height: new_h,
+                pixels: Pixels::Rgb(resized.into_raw()),
+            })
+        }
+        Pixels::Rgba(buf) => {
+            let src = image::RgbaImage::from_raw(img.width, img.height, buf.clone())
+                .ok_or_else(|| "Invalid RGBA buffer dimensions for resize".to_string())?;
+            let resized =
+                image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::Lanczos3);
+            Ok(ImageData {
+                width: new_w,
+                height: new_h,
+                pixels: Pixels::Rgba(resized.into_raw()),
+            })
+        }
+    }
+}
+
+/// Convert `ImageData` (RGB or RGBA) to tightly packed 32-bit BGRA for GDI display,
+/// compositing transparent pixels over a dark checkerboard when alpha is present.
+pub fn image_to_display_bgra(img: &ImageData) -> Vec<u8> {
+    let pixel_count = (img.width as usize) * (img.height as usize);
+    let mut out = vec![0u8; pixel_count * 4];
+    match &img.pixels {
+        Pixels::Rgb(rgb) => {
+            for (dst, src) in out.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        }
+        Pixels::Rgba(rgba) => {
+            for (dst, src) in out.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+            composite_checkerboard_bgra(&mut out, img.width, img.height);
+        }
+    }
+    out
+}
+
+/// Alpha-blend any non-opaque BGRA pixels onto a subtle dark checkerboard for GDI display.
+pub fn composite_checkerboard_bgra(bgra: &mut [u8], width: u32, height: u32) {
+    let w = width as usize;
+    let h = height as usize;
+    if bgra.len() < w * h * 4 {
+        return;
+    }
+    // Fast check: skip work entirely if every pixel is opaque (common for screen captures).
+    if bgra.chunks_exact(4).all(|px| px[3] == 255) {
+        return;
+    }
+    for y in 0..h {
+        let cy = (y >> 3) & 1;
+        let row = &mut bgra[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            let px = &mut row[x * 4..x * 4 + 4];
+            let a = px[3] as u32;
+            if a == 255 {
+                continue;
+            }
+            let bg: u32 = if ((x >> 3) & 1) ^ cy == 0 { 42 } else { 56 };
+            let inv = 255 - a;
+            px[0] = ((px[0] as u32 * a + bg * inv + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + bg * inv + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + bg * inv + 127) / 255) as u8;
+            px[3] = 255;
+        }
+    }
+}
+
 fn encode_single(
     img: &ImageData,
     lossless: bool,
@@ -379,5 +550,58 @@ mod tests {
             pixels: Pixels::Rgb(vec![0u8; 10]),
         };
         assert!(encode_best_webp(&img, 90, 1).is_err());
+    }
+
+    #[test]
+    fn encode_lossy_lossless_and_decode_bgra_roundtrip() {
+        let w = 32u32;
+        let h = 24u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = (x * 7) as u8;
+                rgb[i + 1] = (y * 10) as u8;
+                rgb[i + 2] = 180;
+            }
+        }
+        let img = ImageData {
+            width: w,
+            height: h,
+            pixels: Pixels::Rgb(rgb),
+        };
+
+        let ll = encode_lossless_webp(&img, 4).expect("lossless");
+        let (dw, dh, bgra) = decode_webp_bgra(&ll).expect("decode lossless bgra");
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(bgra.len(), (w * h * 4) as usize);
+        // Pixel (0, 0) was RGB(0, 0, 180) -> BGRA(180, 0, 0, 255)
+        assert_eq!(&bgra[0..4], &[180, 0, 0, 255]);
+
+        let ls_hi = encode_lossy_webp(&img, 90, 6).expect("lossy q90");
+        let ls_lo = encode_lossy_webp(&img, 30, 6).expect("lossy q30");
+        assert!(ls_lo.len() <= ls_hi.len());
+        let (dw2, dh2, bgra2) = decode_webp_bgra(&ls_lo).expect("decode lossy bgra");
+        assert_eq!((dw2, dh2), (w, h));
+        assert_eq!(bgra2.len(), (w * h * 4) as usize);
+    }
+
+    #[test]
+    fn scaled_dimensions_and_resize_preserve_format() {
+        assert_eq!(scaled_dimensions(1920, 1080, 100), (1920, 1080));
+        assert_eq!(scaled_dimensions(1920, 1080, 75), (1440, 810));
+        assert_eq!(scaled_dimensions(1920, 1080, 50), (960, 540));
+        assert_eq!(scaled_dimensions(1920, 1080, 25), (480, 270));
+        assert_eq!(scaled_dimensions(2, 2, 25), (1, 1));
+
+        let img = ImageData {
+            width: 40,
+            height: 20,
+            pixels: Pixels::Rgba([10u8, 20, 30, 128].repeat(40 * 20)),
+        };
+        let half = resize_image(&img, 50).expect("resize 50%");
+        assert_eq!((half.width, half.height), (20, 10));
+        assert!(matches!(half.pixels, Pixels::Rgba(_)));
+        assert_eq!(half.pixels.as_slice().len(), 20 * 10 * 4);
     }
 }

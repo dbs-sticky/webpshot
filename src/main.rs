@@ -4,6 +4,7 @@ mod capture;
 mod clipboard;
 mod config;
 mod hotkey;
+mod preview;
 mod startup;
 mod tray;
 mod util;
@@ -13,6 +14,9 @@ mod worker;
 use clipboard::{ClipboardReadTry, PublishTry};
 use config::{APP_NAME, Config, LoadOutcome, ReloadOutcome};
 use hotkey::{ActiveHotkeys, HOTKEY_ID_CAPTURE, HOTKEY_ID_CLIPBOARD, Win32Hotkeys};
+use preview::{
+    PreviewConfig, PreviewOutcome, PreviewResult, PreviewSession, WM_APP_PREVIEW_COMPLETE,
+};
 use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -21,8 +25,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tray::{
     IDM_AUTO_CONVERT, IDM_CAPTURE, IDM_CAPTURE_DELAYED, IDM_CONVERT_CLIP, IDM_EDIT_CONFIG,
-    IDM_OPEN_TEMP, IDM_QUIT, IDM_RELOAD_CONFIG, IDM_STARTUP, NIN_KEYSELECT, NIN_SELECT,
-    TRAY_FAST_ATTEMPTS, TRAY_MAX_ATTEMPTS, TrayHandle, TrayOwner, TrayRetryState,
+    IDM_OPEN_TEMP, IDM_PREVIEW_CAPTURE, IDM_QUIT, IDM_RELOAD_CONFIG, IDM_STARTUP, NIN_KEYSELECT,
+    NIN_SELECT, TRAY_FAST_ATTEMPTS, TRAY_MAX_ATTEMPTS, TrayHandle, TrayOwner, TrayRetryState,
     TrayTimerDirective, WM_APP_TRAY,
 };
 use util::{open_path, staging_dir, to_wide};
@@ -99,6 +103,7 @@ struct AppState {
     last_seen_clip_seq: u32,
     pending_read: Option<PendingClipboardRead>,
     pending_write: Option<PendingClipboardWrite>,
+    preview_session: Option<PreviewSession>,
     worker: JobWorker,
 }
 
@@ -310,6 +315,82 @@ fn cancel_pending_write(cell: &RefCell<AppState>) {
     }
 }
 
+/// Close any open preview window outside any `RefCell` borrow.
+fn close_preview(cell: &RefCell<AppState>) {
+    let old = cell.borrow_mut().preview_session.take();
+    drop(old);
+}
+
+fn open_preview(cell: &RefCell<AppState>, source: JobSource, image: webp_enc::ImageData) {
+    close_preview(cell);
+    cancel_pending_write(cell);
+
+    let (hinstance, hwnd, tray, preview_cfg) = {
+        let state = cell.borrow();
+        (
+            state.hinstance,
+            state.hwnd,
+            state.tray_handle,
+            PreviewConfig {
+                initial_quality: state.cfg.lossy_quality,
+                fast_effort: state.cfg.webp_effort,
+                final_effort: state.cfg.final_webp_effort,
+            },
+        )
+    };
+
+    // Never hold `AppState` borrow while creating/showing a Win32 window
+    match PreviewSession::open(hinstance, hwnd, source, image, preview_cfg) {
+        Ok(session) => {
+            cell.borrow_mut().preview_session = Some(session);
+        }
+        Err(e) => {
+            tray.notify(APP_NAME, &format!("Could not open preview: {e}"), false);
+        }
+    }
+}
+
+fn publish_preview_result(cell: &RefCell<AppState>, res: PreviewResult) {
+    let tray = cell.borrow().tray_handle;
+    let (staged_file, hdrop_payload) =
+        match worker::stage_encoded_webp(&res.bytes, &staging_dir(), STAGING_KEEP_COUNT) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tray.notify(APP_NAME, &e, false);
+                return;
+            }
+        };
+
+    // User explicitly accepted right now: issue a fresh job ID and current clipboard sequence
+    let (id, auto_gen) = cell.borrow().worker.gate().accept_job();
+    let expected_seq = clipboard::sequence_number();
+    let ready = ReadyToPublish {
+        id,
+        source: res.source,
+        auto_gen,
+        expected_seq,
+        staged_file,
+        hdrop_payload,
+        byte_len: res.bytes.len(),
+        used_lossless: res.used_lossless,
+    };
+    let pending = PendingClipboardWrite {
+        ready,
+        deadline: Instant::now() + CLIP_RETRY_BUDGET,
+    };
+    attempt_clipboard_write(cell, pending);
+}
+
+fn handle_preview_complete(cell: &RefCell<AppState>) {
+    let session = cell.borrow_mut().preview_session.take();
+    let outcome = session.as_ref().and_then(PreviewSession::take_outcome);
+    drop(session);
+
+    if let Some(PreviewOutcome::Accepted(res)) = outcome {
+        publish_preview_result(cell, res);
+    }
+}
+
 fn submit_job(
     cell: &RefCell<AppState>,
     source: JobSource,
@@ -339,6 +420,7 @@ fn submit_job(
         input,
         lossy_quality: state.cfg.lossy_quality,
         webp_effort: state.cfg.webp_effort,
+        preview: state.cfg.preview_after_capture && matches!(source, JobSource::ClipboardManual),
         staging_dir: staging_dir(),
         keep_count: STAGING_KEEP_COUNT,
     };
@@ -370,6 +452,8 @@ fn run_capture(cell: &RefCell<AppState>) {
         let _ = KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
     }
     reload_config(cell, false);
+    // Close any open preview window before capturing so it won't appear in the screenshot
+    close_preview(cell);
 
     let (hinstance, tray) = {
         let mut state = cell.borrow_mut();
@@ -387,13 +471,18 @@ fn run_capture(cell: &RefCell<AppState>) {
     match grabbed {
         Ok(Some(selection)) => {
             cancel_pending_read(cell);
-            submit_job(
-                cell,
-                JobSource::ScreenCapture,
-                selection.clipboard_seq,
-                JobInput::Image(selection.image),
-                None,
-            );
+            let show_preview = cell.borrow().cfg.preview_after_capture;
+            if show_preview {
+                open_preview(cell, JobSource::ScreenCapture, selection.image);
+            } else {
+                submit_job(
+                    cell,
+                    JobSource::ScreenCapture,
+                    selection.clipboard_seq,
+                    JobInput::Image(selection.image),
+                    None,
+                );
+            }
         }
         Ok(None) => {
             // Cancelled capture must never publish or disrupt existing clipboard
@@ -524,6 +613,27 @@ fn handle_completed_job(cell: &RefCell<AppState>) {
             };
             attempt_clipboard_write(cell, pending);
         }
+        JobOutcome::ReadyForPreview {
+            id,
+            source,
+            auto_gen,
+            expected_seq,
+            image,
+        } => {
+            let fresh = {
+                let state = cell.borrow();
+                state.worker.gate().is_fresh(
+                    id,
+                    source,
+                    auto_gen,
+                    expected_seq,
+                    clipboard::sequence_number(),
+                )
+            };
+            if fresh {
+                open_preview(cell, source, image);
+            }
+        }
         JobOutcome::NeedsClipboardFallback {
             id,
             source,
@@ -634,7 +744,7 @@ fn attempt_clipboard_write(cell: &RefCell<AppState>, mut pending: PendingClipboa
                 state.last_self_clip_seq = new_seq;
                 state.last_seen_clip_seq = new_seq;
             }
-            let kb = (pending.ready.byte_len as f64) / 1024.0;
+            let size_str = preview::format_bytes(pending.ready.byte_len);
             let codec = if pending.ready.used_lossless {
                 "lossless"
             } else {
@@ -648,7 +758,7 @@ fn attempt_clipboard_write(cell: &RefCell<AppState>, mut pending: PendingClipboa
             if cfg.notifications {
                 tray.notify(
                     APP_NAME,
-                    &format!("{prefix}WebP ready to paste ({kb:.0} KB, {codec})"),
+                    &format!("{prefix}WebP ready to paste ({size_str}, {codec})"),
                     cfg.notification_sound,
                 );
             }
@@ -681,6 +791,48 @@ fn attempt_clipboard_write(cell: &RefCell<AppState>, mut pending: PendingClipboa
                     false,
                 );
             }
+        }
+    }
+}
+
+fn toggle_preview_capture(cell: &RefCell<AppState>) {
+    let target = !cell.borrow().cfg.preview_after_capture;
+    reload_config(cell, false);
+
+    let (tray, old_cfg) = {
+        let state = cell.borrow();
+        (state.tray_handle, state.cfg.clone())
+    };
+
+    let mut new_cfg = old_cfg;
+    new_cfg.preview_after_capture = target;
+
+    match new_cfg.save_preserving_invalid_file() {
+        Ok(mtime) => {
+            let display_cfg = {
+                let mut state = cell.borrow_mut();
+                state.cfg = new_cfg.clone();
+                state.cfg_mtime = mtime;
+                state.last_invalid_cfg_mtime = None;
+                state.display_config()
+            };
+            tray.refresh(&display_cfg);
+
+            let state_str = if target { "enabled" } else { "disabled" };
+            if new_cfg.notifications {
+                tray.notify(
+                    APP_NAME,
+                    &format!("Preview before copying {state_str}."),
+                    new_cfg.notification_sound,
+                );
+            }
+        }
+        Err(e) => {
+            tray.notify(
+                APP_NAME,
+                &format!("Could not save preview toggle: {e}"),
+                false,
+            );
         }
     }
 }
@@ -770,6 +922,7 @@ fn handle_menu_command(cell: &RefCell<AppState>, cmd: u32) {
         IDM_CONVERT_CLIP => {
             start_clipboard_read(cell, JobSource::ClipboardManual, 0, None, None, None)
         }
+        IDM_PREVIEW_CAPTURE => toggle_preview_capture(cell),
         IDM_AUTO_CONVERT => toggle_auto_convert(cell),
         IDM_STARTUP => {
             let tray = cell.borrow().tray_handle;
@@ -1024,6 +1177,7 @@ fn main() {
         last_seen_clip_seq: clipboard::sequence_number(),
         pending_read: None,
         pending_write: None,
+        preview_session: None,
         worker,
     };
 
@@ -1095,6 +1249,7 @@ fn main() {
         let mut owned = owned_cell.into_inner();
         owned.pending_read = None;
         owned.pending_write = None;
+        owned.preview_session = None;
         owned.worker.shutdown();
         hotkey::unregister_all(hwnd);
         if owned.clip_listener_active {
@@ -1304,12 +1459,17 @@ unsafe extern "system" fn owner_wnd_proc(
                 handle_completed_job(cell);
                 0
             }
+            WM_APP_PREVIEW_COMPLETE => {
+                handle_preview_complete(cell);
+                0
+            }
             WM_QUERYENDSESSION => 1,
             WM_ENDSESSION => {
                 if wparam != 0 {
                     // Windows may terminate the process immediately after WM_ENDSESSION returns;
                     // shut down worker and remove tray icon synchronously here.
                     kill_all_timers(hwnd);
+                    close_preview(cell);
                     let tray = {
                         let mut state = cell.borrow_mut();
                         state.pending_read = None;

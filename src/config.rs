@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 pub const APP_NAME: &str = "WebPShot";
 pub const DEFAULT_WEBP_EFFORT: u8 = 1;
+pub const DEFAULT_FINAL_WEBP_EFFORT: u8 = 6;
 pub const DEFAULT_LOSSY_QUALITY: u8 = 90;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +16,8 @@ pub struct Config {
     pub clipboard_hotkey: String,
     pub lossy_quality: u8,
     pub webp_effort: u8,
+    pub final_webp_effort: u8,
+    pub preview_after_capture: bool,
     pub auto_convert_clipboard: bool,
     pub notifications: bool,
     pub notification_sound: bool,
@@ -27,6 +30,8 @@ impl Default for Config {
             clipboard_hotkey: "ctrl+alt+v".to_string(),
             lossy_quality: DEFAULT_LOSSY_QUALITY,
             webp_effort: DEFAULT_WEBP_EFFORT,
+            final_webp_effort: DEFAULT_FINAL_WEBP_EFFORT,
+            preview_after_capture: true,
             auto_convert_clipboard: false,
             notifications: true,
             notification_sound: false,
@@ -165,6 +170,7 @@ impl Config {
     fn clamp(&mut self) {
         self.lossy_quality = self.lossy_quality.clamp(1, 100);
         self.webp_effort = self.webp_effort.clamp(0, 6);
+        self.final_webp_effort = self.final_webp_effort.clamp(0, 6);
     }
 
     fn render_toml(&self) -> String {
@@ -181,10 +187,16 @@ hotkey = "{hotkey}"
 # Global hotkey to convert an image currently on the clipboard to WebP (leave "" to disable)
 clipboard_hotkey = "{clip_hotkey}"
 
-# WebP encoding: lossy quality (1-100) and effort (0 = fastest .. 6 = smallest, default 1)
-# Both lossless and lossy are encoded in parallel and whichever is smaller is kept.
+# WebP encoding: lossy quality (1-100) and effort (0 = fastest .. 6 = smallest)
+# `webp_effort` is used for live preview and auto-convert (default 1).
+# `final_webp_effort` is used for the high-effort final encode in the preview window (default 6).
 lossy_quality = {lossy_quality}
 webp_effort = {webp_effort}
+final_webp_effort = {final_webp_effort}
+
+# Open an interactive preview window with quality slider & scale pills after screen capture
+# and manual clipboard convert (auto-convert clipboard always stays instant and silent)
+preview_after_capture = {preview_after_capture}
 
 # Automatically convert any image placed on the clipboard (e.g. from Win+Shift+S) into WebP
 auto_convert_clipboard = {auto_convert}
@@ -195,6 +207,8 @@ notification_sound = {sound}
 "#,
             lossy_quality = self.lossy_quality,
             webp_effort = self.webp_effort,
+            final_webp_effort = self.final_webp_effort,
+            preview_after_capture = self.preview_after_capture,
             auto_convert = self.auto_convert_clipboard,
             notifications = self.notifications,
             sound = self.notification_sound,
@@ -253,7 +267,9 @@ mod tests {
     fn default_effort_is_one_and_round_trips() {
         let cfg = Config::default();
         assert_eq!(cfg.webp_effort, 1);
+        assert_eq!(cfg.final_webp_effort, 6);
         assert_eq!(cfg.lossy_quality, 90);
+        assert!(cfg.preview_after_capture);
 
         let rendered = cfg.render_toml();
         let parsed: Config = toml::from_str(&rendered).expect("valid rendered toml");

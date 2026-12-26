@@ -24,6 +24,7 @@ pub const NIN_KEYSELECT: u32 = 0x0401;
 pub const IDM_CAPTURE: u32 = 1001;
 pub const IDM_CAPTURE_DELAYED: u32 = 1011;
 pub const IDM_CONVERT_CLIP: u32 = 1002;
+pub const IDM_PREVIEW_CAPTURE: u32 = 1012;
 pub const IDM_AUTO_CONVERT: u32 = 1005;
 pub const IDM_STARTUP: u32 = 1006;
 pub const IDM_OPEN_TEMP: u32 = 1007;
@@ -221,6 +222,18 @@ pub fn show_context_menu(hwnd: HWND, cfg: &Config, startup_on: bool) -> u32 {
         let _ = SetMenuDefaultItem(hmenu, IDM_CAPTURE, 0);
 
         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+
+        let preview_flag = if cfg.preview_after_capture {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        append_str(
+            hmenu,
+            MF_STRING | preview_flag,
+            IDM_PREVIEW_CAPTURE,
+            "Preview before copying",
+        );
 
         let auto_flag = if cfg.auto_convert_clipboard {
             MF_CHECKED

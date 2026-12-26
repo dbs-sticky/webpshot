@@ -1,6 +1,6 @@
 [package]
 name = "webpshot"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2024"
 description = "Fast Windows 11 tray utility for region/window screenshots and clipboard images saved as WebP"
 
